@@ -84,6 +84,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS tasks (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid        TEXT DEFAULT '',
     title            TEXT NOT NULL,
     description      TEXT DEFAULT '',
     assigned_to_jid  TEXT DEFAULT '',
@@ -98,6 +99,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS deadlines (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid    TEXT DEFAULT '',
     title        TEXT NOT NULL,
     category     TEXT DEFAULT 'project' CHECK(category IN ('hackathon','project','event')),
     due_date     TEXT NOT NULL,
@@ -109,6 +111,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS project_notes (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid    TEXT DEFAULT '',
     project_name TEXT NOT NULL,
     note         TEXT NOT NULL,
     added_by     TEXT DEFAULT '',
@@ -128,6 +131,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS daily_summaries (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid    TEXT DEFAULT '',
     date         TEXT NOT NULL,
     summary_text TEXT NOT NULL,
     created_at   TEXT DEFAULT ''
@@ -146,6 +150,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS code_snippets (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid    TEXT DEFAULT '',
     title        TEXT NOT NULL,
     language     TEXT DEFAULT 'javascript',
     code         TEXT NOT NULL,
@@ -156,6 +161,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS audit_log (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid     TEXT DEFAULT '',
     action        TEXT NOT NULL,
     entity_type   TEXT NOT NULL,
     entity_id     TEXT DEFAULT '',
@@ -194,6 +200,37 @@ db.exec(`
     created_at  TEXT DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS poll_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid    TEXT NOT NULL,
+    poll_msg_id  TEXT UNIQUE NOT NULL,
+    question     TEXT NOT NULL,
+    options_json TEXT DEFAULT '[]',
+    poll_type    TEXT DEFAULT 'general',
+    created_at   TEXT DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS poll_votes (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid        TEXT NOT NULL,
+    poll_msg_id      TEXT NOT NULL,
+    voter_jid        TEXT NOT NULL,
+    voter_name       TEXT DEFAULT '',
+    selected_options TEXT DEFAULT '',
+    updated_at       TEXT DEFAULT (datetime('now')),
+    UNIQUE(poll_msg_id, voter_jid)
+  );
+
+  CREATE TABLE IF NOT EXISTS reactions_log (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid     TEXT NOT NULL,
+    target_msg_id TEXT DEFAULT '',
+    sender_jid    TEXT DEFAULT '',
+    sender_name   TEXT DEFAULT '',
+    emoji         TEXT DEFAULT '',
+    created_at    TEXT DEFAULT (datetime('now'))
+  );
+
   -- Performance Indexes
   CREATE INDEX IF NOT EXISTS idx_messages_group_time ON messages(group_jid, timestamp);
   CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
@@ -206,9 +243,12 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_conv_chat ON conversation_history(chat_jid, created_at);
   CREATE INDEX IF NOT EXISTS idx_resources_group ON resources(group_jid, created_at);
   CREATE INDEX IF NOT EXISTS idx_resources_url ON resources(url);
+  CREATE INDEX IF NOT EXISTS idx_poll_events_group ON poll_events(group_jid, created_at);
+  CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes(poll_msg_id);
+  CREATE INDEX IF NOT EXISTS idx_reactions_target ON reactions_log(target_msg_id);
 `);
 
-// Safe migrations for tasks and authorized_chats table
+// Safe migrations for tasks, deadlines, notes, snippets, audit_log, daily_summaries, authorized_chats, team_members, messages
 const tableMigrations = [
   `ALTER TABLE tasks ADD COLUMN notified_24h INTEGER DEFAULT 0;`,
   `ALTER TABLE tasks ADD COLUMN notified_due INTEGER DEFAULT 0;`,
@@ -216,10 +256,22 @@ const tableMigrations = [
   `ALTER TABLE tasks ADD COLUMN updated_at TEXT DEFAULT '';`,
   `ALTER TABLE tasks ADD COLUMN block_reason TEXT DEFAULT '';`,
   `ALTER TABLE tasks ADD COLUMN notified_overdue_at TEXT DEFAULT '';`,
+  `ALTER TABLE tasks ADD COLUMN group_jid TEXT DEFAULT '';`,
+  `ALTER TABLE deadlines ADD COLUMN group_jid TEXT DEFAULT '';`,
+  `ALTER TABLE project_notes ADD COLUMN group_jid TEXT DEFAULT '';`,
+  `ALTER TABLE code_snippets ADD COLUMN group_jid TEXT DEFAULT '';`,
+  `ALTER TABLE audit_log ADD COLUMN group_jid TEXT DEFAULT '';`,
+  `ALTER TABLE daily_summaries ADD COLUMN group_jid TEXT DEFAULT '';`,
   `ALTER TABLE authorized_chats ADD COLUMN chime_mode TEXT DEFAULT 'normal';`,
   `ALTER TABLE team_members ADD COLUMN email TEXT DEFAULT '';`,
   `ALTER TABLE team_members ADD COLUMN extra_info TEXT DEFAULT '';`,
   `ALTER TABLE messages ADD COLUMN msg_id TEXT DEFAULT '';`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_msg_id ON messages(msg_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks(group_jid, status);`,
+  `CREATE INDEX IF NOT EXISTS idx_deadlines_group ON deadlines(group_jid, due_date);`,
+  `CREATE INDEX IF NOT EXISTS idx_notes_group ON project_notes(group_jid);`,
+  `CREATE INDEX IF NOT EXISTS idx_snippets_group ON code_snippets(group_jid);`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_group ON audit_log(group_jid, created_at);`,
 ];
 for (const sql of tableMigrations) {
   try { db.exec(sql); } catch (e) { /* Column already exists */ }
@@ -308,18 +360,31 @@ export function isMemberRegistered(jid) {
   return !!row;
 }
 
+// ─── Group-Scoping Helper ────────────────────────────────────────────────────
+
+/**
+ * Normalizes a chat JID for group-scoped tables.
+ * Only group JIDs (`@g.us`) isolate shared squad data; DMs return '' (global view).
+ */
+function normalizeGroupScope(group_jid) {
+  return group_jid && String(group_jid).endsWith('@g.us') ? String(group_jid) : '';
+}
+
 // ─── tasks ────────────────────────────────────────────────────────────────────
 
 /** Create a new task. */
-export function createTask({ title, description, assigned_to_jid, assigned_to_name, project_name, due_date }) {
+export function createTask({ title, description, assigned_to_jid, assigned_to_name, project_name, due_date, group_jid = '' }) {
   const now = getNow();
+  const scope = normalizeGroupScope(group_jid);
+  const safeJid = assigned_to_jid && isMemberRegistered(assigned_to_jid) ? assigned_to_jid : null;
   const info = db.prepare(`
-    INSERT INTO tasks (title, description, assigned_to_jid, assigned_to_name, project_name, due_date, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO tasks (group_jid, title, description, assigned_to_jid, assigned_to_name, project_name, due_date, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
+    scope,
     title,
     description || '',
-    assigned_to_jid || '',
+    safeJid,
     assigned_to_name || '',
     project_name || '',
     due_date || '',
@@ -341,12 +406,13 @@ export function updateTaskStatus(task_id, status) {
 
 /** Reassign a task to another team member. */
 export function reassignTask(task_id, { assigned_to_jid, assigned_to_name }) {
+  const safeJid = assigned_to_jid && isMemberRegistered(assigned_to_jid) ? assigned_to_jid : null;
   db.prepare(`
     UPDATE tasks SET
       assigned_to_jid = ?,
       assigned_to_name = ?
     WHERE id = ?
-  `).run(assigned_to_jid || '', assigned_to_name || '', task_id);
+  `).run(safeJid, assigned_to_name || '', task_id);
   return db.prepare('SELECT * FROM tasks WHERE id = ?').get(task_id);
 }
 
@@ -359,9 +425,11 @@ export function deleteTask(task_id) {
 }
 
 /** List tasks with optional filters. */
-export function listTasks({ assigned_to_jid, status, project_name } = {}) {
+export function listTasks({ assigned_to_jid, status, project_name, group_jid } = {}) {
+  const scope = normalizeGroupScope(group_jid);
   let query = 'SELECT * FROM tasks WHERE 1=1';
   const params = [];
+  if (scope)           { query += " AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)"; params.push(scope); }
   if (assigned_to_jid) { query += ' AND assigned_to_jid = ?'; params.push(assigned_to_jid); }
   if (status)          { query += ' AND status = ?';          params.push(status); }
   if (project_name)    { query += ' AND lower(project_name) LIKE ?'; params.push(`%${project_name.toLowerCase()}%`); }
@@ -369,18 +437,40 @@ export function listTasks({ assigned_to_jid, status, project_name } = {}) {
   return db.prepare(query).all(...params);
 }
 
-/** Get all open tasks (todo / in_progress / blocked). */
-export function getOpenTasks() {
+/** Get all open tasks (todo / in_progress / blocked), optionally scoped to a group. */
+export function getOpenTasks(group_jid = '') {
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM tasks
+      WHERE status IN ('todo','in_progress','blocked')
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY due_date ASC, created_at ASC
+    `).all(scope);
+  }
   return db.prepare(`
     SELECT * FROM tasks WHERE status IN ('todo','in_progress','blocked') ORDER BY due_date ASC, created_at ASC
   `).all();
 }
 
 /** Get tasks due within the next N hours, filtering by notification flag. */
-export function getTasksDueSoon(withinHours = 24, flagField = 'notified_24h') {
+export function getTasksDueSoon(withinHours = 24, flagField = 'notified_24h', group_jid = '') {
   const safeFlag = flagField === 'notified_24h' ? 'notified_24h' : 'notified_24h';
   const now = getNow();
   const future = getRelativeTime(withinHours);
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM tasks
+      WHERE status NOT IN ('done')
+        AND due_date != ''
+        AND datetime(due_date) <= datetime(?)
+        AND datetime(due_date) > datetime(?)
+        AND ${safeFlag} = 0
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY datetime(due_date) ASC
+    `).all(future, now, scope);
+  }
   return db.prepare(`
     SELECT * FROM tasks
     WHERE status NOT IN ('done')
@@ -419,26 +509,31 @@ export function markTaskDueNotified(id) {
 // ─── deadlines ────────────────────────────────────────────────────────────────
 
 /** Add a new deadline. */
-export function addDeadline({ title, category, due_date, description }) {
+export function addDeadline({ title, category, due_date, description, group_jid = '' }) {
   const now = getNow();
+  const scope = normalizeGroupScope(group_jid);
   const info = db.prepare(`
-    INSERT INTO deadlines (title, category, due_date, description, created_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(title, category || 'project', due_date, description || '', now);
+    INSERT INTO deadlines (group_jid, title, category, due_date, description, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(scope, title, category || 'project', due_date, description || '', now);
   return db.prepare('SELECT * FROM deadlines WHERE id = ?').get(info.lastInsertRowid);
 }
 
-/** List deadlines with optional upcoming filter. */
-export function listDeadlines({ upcomingOnly = true } = {}) {
-  if (upcomingOnly) {
-    const now = getNow();
-    return db.prepare(`
-      SELECT * FROM deadlines
-      WHERE datetime(due_date) >= datetime(?)
-      ORDER BY datetime(due_date) ASC
-    `).all(now);
+/** List deadlines with optional upcoming filter and group scope. */
+export function listDeadlines({ upcomingOnly = true, group_jid = '' } = {}) {
+  const scope = normalizeGroupScope(group_jid);
+  const params = [];
+  let query = 'SELECT * FROM deadlines WHERE 1=1';
+  if (scope) {
+    query += " AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)";
+    params.push(scope);
   }
-  return db.prepare('SELECT * FROM deadlines ORDER BY datetime(due_date) ASC').all();
+  if (upcomingOnly) {
+    query += ' AND datetime(due_date) >= datetime(?)';
+    params.push(getNow());
+  }
+  query += ' ORDER BY datetime(due_date) ASC';
+  return db.prepare(query).all(...params);
 }
 
 /** Delete a deadline by ID. */
@@ -450,21 +545,27 @@ export function deleteDeadline(id) {
 }
 
 /** Get all upcoming (future) deadlines ordered soonest first. */
-export function getUpcomingDeadlines() {
-  const now = getNow();
-  return db.prepare(`
-    SELECT * FROM deadlines
-    WHERE datetime(due_date) >= datetime(?)
-    ORDER BY datetime(due_date) ASC
-  `).all(now);
+export function getUpcomingDeadlines(group_jid = '') {
+  return listDeadlines({ upcomingOnly: true, group_jid });
 }
 
 /** Get deadlines due within N hours, filtering by notification flag. */
-export function getDeadlinesDueSoon(withinHours = 24, flagField = 'notified_24h') {
+export function getDeadlinesDueSoon(withinHours = 24, flagField = 'notified_24h', group_jid = '') {
   const validFlags = ['notified_24h', 'notified_1h'];
   const safeFlag = validFlags.includes(flagField) ? flagField : 'notified_24h';
   const now = getNow();
   const future = getRelativeTime(withinHours);
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM deadlines
+      WHERE datetime(due_date) >= datetime(?)
+        AND datetime(due_date) <= datetime(?)
+        AND ${safeFlag} = 0
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY datetime(due_date) ASC
+    `).all(now, future, scope);
+  }
   return db.prepare(`
     SELECT * FROM deadlines
     WHERE datetime(due_date) >= datetime(?)
@@ -484,28 +585,55 @@ export function markDeadlineNotified(id, flagField = 'notified_24h') {
 // ─── project_notes ────────────────────────────────────────────────────────────
 
 /** Save a project note. */
-export function saveProjectNote({ project_name, note, added_by }) {
+export function saveProjectNote({ project_name, note, added_by, group_jid = '' }) {
   const now = getNow();
+  const scope = normalizeGroupScope(group_jid);
   const info = db.prepare(`
-    INSERT INTO project_notes (project_name, note, added_by, created_at)
-    VALUES (?, ?, ?, ?)
-  `).run(project_name, note, added_by || '', now);
+    INSERT INTO project_notes (group_jid, project_name, note, added_by, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(scope, project_name, note, added_by || '', now);
   return db.prepare('SELECT * FROM project_notes WHERE id = ?').get(info.lastInsertRowid);
 }
 
 /** Get all notes for a project. */
-export function getProjectNotes(project_name) {
+export function getProjectNotes(project_name, group_jid = '') {
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM project_notes
+      WHERE lower(project_name) LIKE ?
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY created_at DESC
+    `).all(`%${project_name.toLowerCase()}%`, scope);
+  }
   return db.prepare(`
     SELECT * FROM project_notes WHERE lower(project_name) LIKE ? ORDER BY created_at DESC
   `).all(`%${project_name.toLowerCase()}%`);
 }
 
 /** Search project notes across projects and content. */
-export function searchProjectNotes(keyword = '') {
+export function searchProjectNotes(keyword = '', group_jid = '') {
+  const scope = normalizeGroupScope(group_jid);
   if (!keyword || !keyword.trim()) {
+    if (scope) {
+      return db.prepare(`
+        SELECT * FROM project_notes
+        WHERE (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+        ORDER BY created_at DESC LIMIT 20
+      `).all(scope);
+    }
     return db.prepare('SELECT * FROM project_notes ORDER BY created_at DESC LIMIT 20').all();
   }
   const term = `%${keyword.trim().toLowerCase()}%`;
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM project_notes
+      WHERE (lower(project_name) LIKE ? OR lower(note) LIKE ?)
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY created_at DESC
+      LIMIT 20
+    `).all(term, term, scope);
+  }
   return db.prepare(`
     SELECT * FROM project_notes
     WHERE lower(project_name) LIKE ? OR lower(note) LIKE ?
@@ -563,13 +691,14 @@ export function getMessagesSince(group_jid, hoursAgo = 24) {
  * Save a daily brief summary into daily_summaries.
  * Daily summaries are stored permanently (never pruned).
  */
-export function saveDailySummary({ date, summary_text }) {
+export function saveDailySummary({ date, summary_text, group_jid = '' }) {
   const now = getNow();
   const summaryDate = date || now.slice(0, 10);
+  const scope = normalizeGroupScope(group_jid);
   const info = db.prepare(`
-    INSERT INTO daily_summaries (date, summary_text, created_at)
-    VALUES (?, ?, ?)
-  `).run(summaryDate, summary_text, now);
+    INSERT INTO daily_summaries (group_jid, date, summary_text, created_at)
+    VALUES (?, ?, ?, ?)
+  `).run(scope, summaryDate, summary_text, now);
   return db.prepare('SELECT * FROM daily_summaries WHERE id = ?').get(info.lastInsertRowid);
 }
 
@@ -679,8 +808,19 @@ export function setTaskBlockReason(task_id, reason) {
 }
 
 /** Get all tasks currently overdue (past due_date and not done). */
-export function getOverdueTasks() {
+export function getOverdueTasks(group_jid = '') {
   const now = getNow();
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM tasks
+      WHERE status NOT IN ('done')
+        AND due_date != ''
+        AND datetime(due_date) < datetime(?)
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY datetime(due_date) ASC
+    `).all(now, scope);
+  }
   return db.prepare(`
     SELECT * FROM tasks
     WHERE status NOT IN ('done')
@@ -691,37 +831,77 @@ export function getOverdueTasks() {
 }
 
 /** Get all tasks with 'blocked' status. */
-export function getBlockedTasks() {
+export function getBlockedTasks(group_jid = '') {
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM tasks
+      WHERE status = 'blocked'
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY created_at ASC
+    `).all(scope);
+  }
   return db.prepare(`
     SELECT * FROM tasks WHERE status = 'blocked' ORDER BY created_at ASC
   `).all();
 }
 
 /**
+ * Resolve a member's canonical record (by JID first, then fallback name/alias).
+ * Helps keep task ownership resilient across WhatsApp LID vs phone JIDs.
+ */
+export function resolveMemberIdentity(jid, fallbackName = '') {
+  const byJid = jid ? getMember(jid) : null;
+  if (byJid && (byJid.role || byJid.skills || byJid.email || byJid.aliases)) {
+    return byJid;
+  }
+  const byName = fallbackName ? findMemberByName(fallbackName) : null;
+  return byJid || byName || null;
+}
+
+/**
  * Get all tasks for a specific member JID, sorted by urgency.
+ * Matches by JID, canonical member name, aliases, and fallback pushName (LID-safe).
  * Open tasks first (in_progress > blocked > todo), then done.
  */
-export function getTasksByMember(jid, name = '') {
-  if (name) {
-    return db.prepare(`
-      SELECT * FROM tasks
-      WHERE assigned_to_jid = ?
-         OR (assigned_to_name != '' AND LOWER(assigned_to_name) = LOWER(?))
-      ORDER BY
-        CASE status
-          WHEN 'in_progress' THEN 1
-          WHEN 'blocked'     THEN 2
-          WHEN 'todo'        THEN 3
-          WHEN 'done'        THEN 4
-          ELSE 5
-        END,
-        CASE WHEN due_date = '' THEN 1 ELSE 0 END,
-        datetime(due_date) ASC
-    `).all(jid, name.trim());
+export function getTasksByMember(jid, name = '', group_jid = '') {
+  const scope = normalizeGroupScope(group_jid);
+  const member = resolveMemberIdentity(jid, name);
+
+  const candidateNames = new Set();
+  if (name && name.trim()) candidateNames.add(name.trim().toLowerCase());
+  if (member?.name && member.name.trim()) candidateNames.add(member.name.trim().toLowerCase());
+  if (member?.aliases) {
+    for (const alias of member.aliases.split(',')) {
+      const clean = alias.trim().toLowerCase();
+      if (clean) candidateNames.add(clean);
+    }
   }
-  return db.prepare(`
-    SELECT * FROM tasks
-    WHERE assigned_to_jid = ?
+
+  const jids = new Set();
+  if (jid) jids.add(jid);
+  if (member?.jid) jids.add(member.jid);
+
+  const conditions = [];
+  const params = [];
+
+  for (const j of jids) {
+    conditions.push('assigned_to_jid = ?');
+    params.push(j);
+  }
+  for (const n of candidateNames) {
+    conditions.push("(assigned_to_name != '' AND LOWER(assigned_to_name) = ?)");
+    params.push(n);
+  }
+
+  if (conditions.length === 0) return [];
+
+  let sql = `SELECT * FROM tasks WHERE (${conditions.join(' OR ')})`;
+  if (scope) {
+    sql += " AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)";
+    params.push(scope);
+  }
+  sql += `
     ORDER BY
       CASE status
         WHEN 'in_progress' THEN 1
@@ -732,15 +912,28 @@ export function getTasksByMember(jid, name = '') {
       END,
       CASE WHEN due_date = '' THEN 1 ELSE 0 END,
       datetime(due_date) ASC
-  `).all(jid);
+  `;
+  return db.prepare(sql).all(...params);
 }
 
 /**
  * Get member activity stats (message count + last active) for the last N days.
  * Used by accountability watchdog and velocity report.
  */
-export function getMemberActivityStats(days = 7) {
+export function getMemberActivityStats(days = 7, group_jid = '') {
   const cutoff = getRelativeTime(0, -days);
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT sender_jid, sender_name,
+             COUNT(*) as message_count,
+             MAX(timestamp) as last_active
+      FROM messages
+      WHERE timestamp >= ? AND group_jid = ?
+      GROUP BY sender_jid
+      ORDER BY message_count DESC
+    `).all(cutoff, scope);
+  }
   return db.prepare(`
     SELECT sender_jid, sender_name,
            COUNT(*) as message_count,
@@ -756,28 +949,50 @@ export function getMemberActivityStats(days = 7) {
  * Get team members who have open tasks but haven't sent a message
  * in the last `inactiveDays` days. Used by accountability watchdog.
  */
-export function getInactiveMembersWithTasks(inactiveDays = 2) {
+export function getInactiveMembersWithTasks(inactiveDays = 2, group_jid = '') {
   const cutoff = getRelativeTime(0, -inactiveDays);
-  const assignees = db.prepare(`
-    SELECT DISTINCT assigned_to_jid, assigned_to_name
-    FROM tasks
-    WHERE status NOT IN ('done') AND assigned_to_jid != ''
-  `).all();
+  const scope = normalizeGroupScope(group_jid);
+  const assignees = scope
+    ? db.prepare(`
+        SELECT DISTINCT assigned_to_jid, assigned_to_name
+        FROM tasks
+        WHERE status NOT IN ('done')
+          AND assigned_to_jid != ''
+          AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      `).all(scope)
+    : db.prepare(`
+        SELECT DISTINCT assigned_to_jid, assigned_to_name
+        FROM tasks
+        WHERE status NOT IN ('done') AND assigned_to_jid != ''
+      `).all();
 
   const inactive = [];
   for (const member of assignees) {
-    const lastMsg = db.prepare(`
-      SELECT timestamp FROM messages
-      WHERE sender_jid = ?
-      ORDER BY timestamp DESC LIMIT 1
-    `).get(member.assigned_to_jid);
+    const lastMsg = scope
+      ? db.prepare(`
+          SELECT timestamp FROM messages
+          WHERE sender_jid = ? AND group_jid = ?
+          ORDER BY timestamp DESC LIMIT 1
+        `).get(member.assigned_to_jid, scope)
+      : db.prepare(`
+          SELECT timestamp FROM messages
+          WHERE sender_jid = ?
+          ORDER BY timestamp DESC LIMIT 1
+        `).get(member.assigned_to_jid);
 
     const isInactive = !lastMsg || lastMsg.timestamp < cutoff;
     if (isInactive) {
-      const tasks = db.prepare(`
-        SELECT * FROM tasks
-        WHERE assigned_to_jid = ? AND status NOT IN ('done')
-      `).all(member.assigned_to_jid);
+      const tasks = scope
+        ? db.prepare(`
+            SELECT * FROM tasks
+            WHERE assigned_to_jid = ?
+              AND status NOT IN ('done')
+              AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+          `).all(member.assigned_to_jid, scope)
+        : db.prepare(`
+            SELECT * FROM tasks
+            WHERE assigned_to_jid = ? AND status NOT IN ('done')
+          `).all(member.assigned_to_jid);
       inactive.push({
         jid: member.assigned_to_jid,
         name: member.assigned_to_name,
@@ -799,9 +1014,21 @@ export function markTaskOverdueNotified(task_id) {
  * Get tasks that are overdue and haven't been nudged in the last 24h.
  * Used by the accountability watchdog.
  */
-export function getUnnotifiedOverdueTasks() {
+export function getUnnotifiedOverdueTasks(group_jid = '') {
   const now = getNow();
   const cutoff24h = getRelativeTime(-24);
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM tasks
+      WHERE status NOT IN ('done')
+        AND due_date != ''
+        AND datetime(due_date) < datetime(?)
+        AND (notified_overdue_at = '' OR notified_overdue_at IS NULL OR datetime(notified_overdue_at) < datetime(?))
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY datetime(due_date) ASC
+    `).all(now, cutoff24h, scope);
+  }
   return db.prepare(`
     SELECT * FROM tasks
     WHERE status NOT IN ('done')
@@ -813,8 +1040,19 @@ export function getUnnotifiedOverdueTasks() {
 }
 
 /** Get tasks completed within the last N days (uses completed_at). */
-export function getCompletedTasksInRange(days = 7) {
+export function getCompletedTasksInRange(days = 7, group_jid = '') {
   const cutoff = getRelativeTime(0, -days);
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM tasks
+      WHERE status = 'done'
+        AND completed_at != ''
+        AND datetime(completed_at) >= datetime(?)
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY datetime(completed_at) DESC
+    `).all(cutoff, scope);
+  }
   return db.prepare(`
     SELECT * FROM tasks
     WHERE status = 'done'
@@ -825,8 +1063,17 @@ export function getCompletedTasksInRange(days = 7) {
 }
 
 /** Get tasks created within the last N days. */
-export function getCreatedTasksInRange(days = 7) {
+export function getCreatedTasksInRange(days = 7, group_jid = '') {
   const cutoff = getRelativeTime(0, -days);
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM tasks
+      WHERE datetime(created_at) >= datetime(?)
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY datetime(created_at) DESC
+    `).all(cutoff, scope);
+  }
   return db.prepare(`
     SELECT * FROM tasks
     WHERE datetime(created_at) >= datetime(?)
@@ -894,18 +1141,20 @@ export function listUserReminders(user_jid) {
 /**
  * Save a code snippet with title, language, code, and optional description.
  */
-export function saveCodeSnippet({ title, language = 'javascript', code, description = '', added_by = '' }) {
+export function saveCodeSnippet({ title, language = 'javascript', code, description = '', added_by = '', group_jid = '' }) {
   const now = getNow();
+  const scope = normalizeGroupScope(group_jid);
   const info = db.prepare(`
-    INSERT INTO code_snippets (title, language, code, description, added_by, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(title, language, code, description, added_by, now);
+    INSERT INTO code_snippets (group_jid, title, language, code, description, added_by, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(scope, title, language, code, description, added_by, now);
   logAudit({
     action: 'SAVE',
     entity_type: 'snippet',
     entity_id: String(info.lastInsertRowid),
     details: `${title} [${language}]`,
     performed_by: added_by,
+    group_jid: scope,
   });
   return db.prepare('SELECT * FROM code_snippets WHERE id = ?').get(info.lastInsertRowid);
 }
@@ -913,11 +1162,28 @@ export function saveCodeSnippet({ title, language = 'javascript', code, descript
 /**
  * Search code snippets by title, description, or language.
  */
-export function searchCodeSnippets(keyword = '') {
+export function searchCodeSnippets(keyword = '', group_jid = '') {
+  const scope = normalizeGroupScope(group_jid);
   if (!keyword || !keyword.trim()) {
+    if (scope) {
+      return db.prepare(`
+        SELECT * FROM code_snippets
+        WHERE (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+        ORDER BY created_at DESC LIMIT 10
+      `).all(scope);
+    }
     return db.prepare('SELECT * FROM code_snippets ORDER BY created_at DESC LIMIT 10').all();
   }
   const term = `%${keyword.trim().toLowerCase()}%`;
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM code_snippets
+      WHERE (lower(title) LIKE ? OR lower(description) LIKE ? OR lower(language) LIKE ?)
+        AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY created_at DESC
+      LIMIT 10
+    `).all(term, term, term, scope);
+  }
   return db.prepare(`
     SELECT * FROM code_snippets
     WHERE lower(title) LIKE ?
@@ -940,22 +1206,32 @@ export function getCodeSnippetById(id) {
 /**
  * Append an entry to the audit log.
  */
-export function logAudit({ action, entity_type, entity_id = '', details = '', performed_by = '' }) {
+export function logAudit({ action, entity_type, entity_id = '', details = '', performed_by = '', group_jid = '' }) {
   try {
     const now = getNow();
+    const scope = normalizeGroupScope(group_jid);
     db.prepare(`
-      INSERT INTO audit_log (action, entity_type, entity_id, details, performed_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(action, entity_type, String(entity_id), details, performed_by, now);
+      INSERT INTO audit_log (group_jid, action, entity_type, entity_id, details, performed_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(scope, action, entity_type, String(entity_id), details, performed_by, now);
   } catch (err) {
     console.error('[DB] Failed to write audit log:', err.message);
   }
 }
 
 /**
- * Get the latest N audit log entries.
+ * Get the latest N audit log entries, optionally scoped to a group.
  */
-export function getRecentAuditLogs(limit = 20) {
+export function getRecentAuditLogs(limit = 20, group_jid = '') {
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    return db.prepare(`
+      SELECT * FROM audit_log
+      WHERE (group_jid = ? OR group_jid = '' OR group_jid IS NULL)
+      ORDER BY id DESC
+      LIMIT ?
+    `).all(scope, limit);
+  }
   return db.prepare(`
     SELECT * FROM audit_log
     ORDER BY id DESC
@@ -1150,10 +1426,24 @@ export function isChatPaused(jid) {
 
 /**
  * Delete all data associated with a project name from tasks, deadlines, notes, and resources.
+ * Scoped to group_jid when invoked from a group chat.
  * Returns counts of deleted records per table.
  */
-export function forgetProject(projectName) {
+export function forgetProject(projectName, group_jid = '') {
   const like = `%${projectName.trim()}%`;
+  const scope = normalizeGroupScope(group_jid);
+  if (scope) {
+    const tasks = db.prepare(`DELETE FROM tasks WHERE lower(project_name) LIKE lower(?) AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)`).run(like, scope);
+    const deadlines = db.prepare(`DELETE FROM deadlines WHERE (lower(title) LIKE lower(?) OR lower(description) LIKE lower(?)) AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)`).run(like, like, scope);
+    const notes = db.prepare(`DELETE FROM project_notes WHERE lower(project_name) LIKE lower(?) AND (group_jid = ? OR group_jid = '' OR group_jid IS NULL)`).run(like, scope);
+    const resources = db.prepare(`DELETE FROM resources WHERE (lower(title) LIKE lower(?) OR lower(url) LIKE lower(?)) AND group_jid = ?`).run(like, like, scope);
+    return {
+      tasks: tasks.changes,
+      deadlines: deadlines.changes,
+      notes: notes.changes,
+      resources: resources.changes,
+    };
+  }
   const tasks    = db.prepare(`DELETE FROM tasks WHERE lower(project_name) LIKE lower(?)`).run(like);
   const deadlines = db.prepare(`DELETE FROM deadlines WHERE lower(title) LIKE lower(?) OR lower(description) LIKE lower(?)`).run(like, like);
   const notes    = db.prepare(`DELETE FROM project_notes WHERE lower(project_name) LIKE lower(?)`).run(like);
@@ -1261,6 +1551,94 @@ export function deleteResource(id) {
   if (!row) return false;
   db.prepare('DELETE FROM resources WHERE id = ?').run(id);
   return true;
+}
+
+// ─── Poll Vote & Reaction Tracking ────────────────────────────────────────────
+
+/**
+ * Record a newly created poll so incoming votes can be matched back to it.
+ */
+export function recordPollCreated({ group_jid, poll_msg_id, question, options = [], poll_type = 'general' }) {
+  if (!poll_msg_id || !group_jid) return null;
+  const now = getNow();
+  db.prepare(`
+    INSERT INTO poll_events (group_jid, poll_msg_id, question, options_json, poll_type, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(poll_msg_id) DO UPDATE SET
+      question = excluded.question,
+      options_json = excluded.options_json,
+      poll_type = excluded.poll_type
+  `).run(group_jid, poll_msg_id, question, JSON.stringify(options), poll_type, now);
+  return db.prepare('SELECT * FROM poll_events WHERE poll_msg_id = ?').get(poll_msg_id);
+}
+
+/** Look up a tracked poll by its WhatsApp message ID. */
+export function getPollByMsgId(poll_msg_id) {
+  if (!poll_msg_id) return null;
+  return db.prepare('SELECT * FROM poll_events WHERE poll_msg_id = ?').get(poll_msg_id);
+}
+
+/**
+ * Upsert a member's vote on a tracked poll.
+ */
+export function recordPollVote({ group_jid, poll_msg_id, voter_jid, voter_name = '', selected_options = '' }) {
+  if (!poll_msg_id || !voter_jid) return null;
+  const now = getNow();
+  const optionsText = Array.isArray(selected_options) ? selected_options.join(', ') : String(selected_options || '');
+  db.prepare(`
+    INSERT INTO poll_votes (group_jid, poll_msg_id, voter_jid, voter_name, selected_options, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(poll_msg_id, voter_jid) DO UPDATE SET
+      voter_name = COALESCE(NULLIF(excluded.voter_name, ''), poll_votes.voter_name),
+      selected_options = excluded.selected_options,
+      updated_at = excluded.updated_at
+  `).run(group_jid || '', poll_msg_id, voter_jid, voter_name, optionsText, now);
+  return db.prepare('SELECT * FROM poll_votes WHERE poll_msg_id = ? AND voter_jid = ?').get(poll_msg_id, voter_jid);
+}
+
+/**
+ * Summarize recent squad vibe check polls for a group (used in Friday retro).
+ */
+export function getRecentVibeSummary(group_jid, days = 7) {
+  const cutoff = getRelativeTime(0, -days);
+  const polls = db.prepare(`
+    SELECT * FROM poll_events
+    WHERE group_jid = ?
+      AND poll_type = 'vibe'
+      AND datetime(created_at) >= datetime(?)
+    ORDER BY created_at DESC
+    LIMIT 3
+  `).all(group_jid, cutoff);
+
+  if (!polls.length) return null;
+
+  const latest = polls[0];
+  const votes = db.prepare(`
+    SELECT voter_jid, voter_name, selected_options, updated_at
+    FROM poll_votes
+    WHERE poll_msg_id = ?
+  `).all(latest.poll_msg_id);
+
+  return {
+    poll_msg_id: latest.poll_msg_id,
+    question: latest.question,
+    created_at: latest.created_at,
+    total_voters: votes.length,
+    voters: votes,
+  };
+}
+
+/**
+ * Record an emoji reaction to a message.
+ */
+export function recordReaction({ group_jid, target_msg_id, sender_jid, sender_name = '', emoji = '' }) {
+  if (!group_jid || !target_msg_id) return null;
+  const now = getNow();
+  const info = db.prepare(`
+    INSERT INTO reactions_log (group_jid, target_msg_id, sender_jid, sender_name, emoji, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(group_jid, target_msg_id, sender_jid || '', sender_name || '', emoji || '', now);
+  return db.prepare('SELECT * FROM reactions_log WHERE id = ?').get(info.lastInsertRowid);
 }
 
 export default db;

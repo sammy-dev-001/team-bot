@@ -38,6 +38,8 @@ import {
   getAllAuthorizedGroupJids,
   getDueReminders,
   markReminderSent,
+  recordPollCreated,
+  getRecentVibeSummary,
   getNow,
 } from './db.js';
 import {
@@ -140,12 +142,11 @@ async function runDailyStandup(sock) {
 
   console.log('[Scheduler] 📋 Running daily standup brief…');
 
-  const openTasks   = getOpenTasks();
-  const deadlines   = getUpcomingDeadlines();
-  const mentions    = extractTaskMentions(openTasks);
-
   for (const groupJid of groups) {
     try {
+      const openTasks = getOpenTasks(groupJid);
+      const deadlines = getUpcomingDeadlines(groupJid);
+      const mentions  = extractTaskMentions(openTasks);
       const last24h = getMessagesSince(groupJid, 24);
       const brief = await generateStandupBrief(groupJid, last24h, openTasks, deadlines);
 
@@ -155,7 +156,7 @@ async function runDailyStandup(sock) {
       // Automatically save 8:00 AM Daily Brief into daily_summaries (kept forever)
       try {
         const todayDate = getNow().slice(0, 10);
-        saveDailySummary({ date: todayDate, summary_text: brief });
+        saveDailySummary({ date: todayDate, summary_text: brief, group_jid: groupJid });
         console.log(`[Scheduler] 💾 Saved 8:00 AM Daily Brief into daily_summaries for ${todayDate}`);
       } catch (saveErr) {
         console.error('[Scheduler] Failed to save daily summary:', saveErr.message);
@@ -174,59 +175,55 @@ async function runAccountabilityWatchdog(sock) {
 
   console.log('[Scheduler] 🕵️‍♂️ Running 2:00 PM Accountability & Struggle Watchdog…');
 
-  const overdueTasks = getUnnotifiedOverdueTasks();
-  const blockedTasks = getBlockedTasks();
-  const inactiveMembers = getInactiveMembersWithTasks(2);
-  const deadlines = getUpcomingDeadlines();
+  for (const groupJid of groups) {
+    const overdueTasks = getUnnotifiedOverdueTasks(groupJid);
+    const blockedTasks = getBlockedTasks(groupJid);
+    const inactiveMembers = getInactiveMembersWithTasks(2, groupJid);
+    const deadlines = getUpcomingDeadlines(groupJid);
 
-  // 1. Question delaying members on overdue tasks
-  if (overdueTasks.length > 0) {
-    for (const t of overdueTasks) {
-      const isPhoneJid = t.assigned_to_jid && t.assigned_to_jid.endsWith('@s.whatsapp.net');
-      const tag = isPhoneJid ? `@${t.assigned_to_jid.split('@')[0]}` : (t.assigned_to_name || 'Teammate');
-      const mention = isPhoneJid ? [t.assigned_to_jid] : [];
+    // 1. Question delaying members on overdue tasks
+    if (overdueTasks.length > 0) {
+      for (const t of overdueTasks) {
+        const isPhoneJid = t.assigned_to_jid && t.assigned_to_jid.endsWith('@s.whatsapp.net');
+        const tag = isPhoneJid ? `@${t.assigned_to_jid.split('@')[0]}` : (t.assigned_to_name || 'Teammate');
+        const mention = isPhoneJid ? [t.assigned_to_jid] : [];
 
-      const delayMessage =
-        `⚠️ *TASK DELAY CHECK* ⚠️\n\n` +
-        `Task *#${t.id}: ${t.title}* assigned to ${tag} was due on *${t.due_date}* and is still pending.\n\n` +
-        `${tag}, what's the status bro? Any blocker holding you down? Let the team know so we can help or adjust! 💪`;
+        const delayMessage =
+          `⚠️ *TASK DELAY CHECK* ⚠️\n\n` +
+          `Task *#${t.id}: ${t.title}* assigned to ${tag} was due on *${t.due_date}* and is still pending.\n\n` +
+          `${tag}, what's the status bro? Any blocker holding you down? Let the team know so we can help or adjust! 💪`;
 
-      for (const groupJid of groups) {
         await sendSafeMessage(sock, groupJid, delayMessage, null, mention);
+        markTaskOverdueNotified(t.id);
       }
-      markTaskOverdueNotified(t.id);
     }
-  }
 
-  // 2. Check in on members who have open tasks but have been silent in group for 48h+
-  if (inactiveMembers.length > 0) {
-    for (const m of inactiveMembers) {
-      const isPhoneJid = m.jid && m.jid.endsWith('@s.whatsapp.net');
-      const tag = isPhoneJid ? `@${m.jid.split('@')[0]}` : m.name;
-      const mention = isPhoneJid ? [m.jid] : [];
-      const taskList = m.tasks.map((t) => `#${t.id} "${t.title}"`).join(', ');
+    // 2. Check in on members who have open tasks but have been silent in group for 48h+
+    if (inactiveMembers.length > 0) {
+      for (const m of inactiveMembers) {
+        const isPhoneJid = m.jid && m.jid.endsWith('@s.whatsapp.net');
+        const tag = isPhoneJid ? `@${m.jid.split('@')[0]}` : m.name;
+        const mention = isPhoneJid ? [m.jid] : [];
+        const taskList = m.tasks.map((t) => `#${t.id} "${t.title}"`).join(', ');
 
-      const checkInMessage =
-        `👀 *MEMBER CHECK-IN*\n\n` +
-        `Hey ${tag}, noticed you haven't dropped an update in the group recently while holding active task(s): *${taskList}*.\n\n` +
-        `How far with progress? If you're blocked or need another pair of hands, give us a quick shout! 🚀`;
+        const checkInMessage =
+          `👀 *MEMBER CHECK-IN*\n\n` +
+          `Hey ${tag}, noticed you haven't dropped an update in the group recently while holding active task(s): *${taskList}*.\n\n` +
+          `How far with progress? If you're blocked or need another pair of hands, give us a quick shout! 🚀`;
 
-      for (const groupJid of groups) {
         await sendSafeMessage(sock, groupJid, checkInMessage, null, mention);
       }
     }
-  }
 
-  // 3. Proactive struggle detection: If 3+ tasks are blocked/overdue, or an urgent deadline looms
-  const totalStruggles = overdueTasks.length + blockedTasks.length;
-  const imminentDeadline = deadlines.some((d) => {
-    const diffHours = (new Date(d.due_date).getTime() - Date.now()) / 3_600_000;
-    return diffHours > 0 && diffHours <= 48;
-  });
+    // 3. Proactive struggle detection: If 3+ tasks are blocked/overdue, or an urgent deadline looms
+    const totalStruggles = overdueTasks.length + blockedTasks.length;
+    const imminentDeadline = deadlines.some((d) => {
+      const diffHours = (new Date(d.due_date).getTime() - Date.now()) / 3_600_000;
+      return diffHours > 0 && diffHours <= 48;
+    });
 
-  if (totalStruggles >= 3 || (imminentDeadline && totalStruggles >= 1)) {
-    console.log('[Scheduler] 🚨 Struggle threshold detected. Generating AI suggestions…');
-    for (const groupJid of groups) {
+    if (totalStruggles >= 3 || (imminentDeadline && totalStruggles >= 1)) {
+      console.log(`[Scheduler] 🚨 Struggle threshold detected for ${groupJid}. Generating AI suggestions…`);
       try {
         const suggestion = await generateStruggleSuggestion(
           groupJid,
@@ -258,19 +255,21 @@ async function runWeeklyVelocityReport(sock) {
 
   console.log('[Scheduler] 📊 Generating Friday Weekly Velocity Report…');
 
-  const completed = getCompletedTasksInRange(7);
-  const created = getCreatedTasksInRange(7);
-  const openTasks = getOpenTasks();
-  const activity = getMemberActivityStats(7);
-
   for (const groupJid of groups) {
     try {
+      const completed = getCompletedTasksInRange(7, groupJid);
+      const created = getCreatedTasksInRange(7, groupJid);
+      const openTasks = getOpenTasks(groupJid);
+      const activity = getMemberActivityStats(7, groupJid);
+      const vibeSummary = getRecentVibeSummary(groupJid, 7);
+
       const report = await generateWeeklyVelocityReport(
         groupJid,
         completed,
         created,
         openTasks,
-        activity
+        activity,
+        vibeSummary
       );
       if (report) {
         await sendSafeMessage(sock, groupJid, report);
@@ -306,7 +305,8 @@ async function runWatchdog(sock) {
         (d.description ? `📝 ${d.description}\n` : '') +
         `\nTeam, make we wrap this up sharp sharp. No dulling! 🚀`;
 
-      for (const groupJid of groups) {
+      const targetGroups = d.group_jid ? groups.filter((g) => g === d.group_jid) : groups;
+      for (const groupJid of targetGroups) {
         await sendSafeMessage(sock, groupJid, alertText);
       }
       markDeadlineNotified(d.id, 'notified_24h');
@@ -329,7 +329,8 @@ async function runWatchdog(sock) {
         (d.description ? `📝 ${d.description}\n` : '') +
         `\nIf you're still pushing commits or wrapping up, please finish up now o! 🏃‍♂️💨`;
 
-      for (const groupJid of groups) {
+      const targetGroups = d.group_jid ? groups.filter((g) => g === d.group_jid) : groups;
+      for (const groupJid of targetGroups) {
         await sendSafeMessage(sock, groupJid, alertText);
       }
       markDeadlineNotified(d.id, 'notified_1h');
@@ -443,7 +444,16 @@ async function runSquadVibeCheck(sock) {
 
   for (const groupJid of groups) {
     try {
-      await sendPollMessage(sock, groupJid, question, options, 1);
+      const sent = await sendPollMessage(sock, groupJid, question, options, 1);
+      if (sent?.key?.id) {
+        recordPollCreated({
+          group_jid: groupJid,
+          poll_msg_id: sent.key.id,
+          question,
+          options,
+          poll_type: 'vibe',
+        });
+      }
       console.log(`[Scheduler] 📊 Squad vibe poll sent to ${groupJid}`);
     } catch (err) {
       console.error(`[Scheduler] Failed to send vibe poll to ${groupJid}:`, err.message);

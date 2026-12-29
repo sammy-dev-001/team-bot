@@ -6,8 +6,44 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import http from 'http';
+import crypto from 'crypto';
 import { getAllAuthorizedGroupJids } from './db.js';
 import { sendSafeMessage } from './whatsapp.js';
+
+/**
+ * Verifies an HMAC-SHA256 webhook signature (e.g. GitHub's `X-Hub-Signature-256: sha256=<hex>`)
+ * using constant-time comparison to prevent timing attacks.
+ * Also supports raw hex HMAC or plain shared-secret match for generic deploy webhooks when `allowPlainSecret` is true.
+ */
+export function verifyHmacSignature(rawBody, signatureHeader, secret, { allowPlainSecret = false } = {}) {
+  if (!secret) return true; // Verification disabled when secret is not configured
+  if (!signatureHeader || typeof signatureHeader !== 'string') return false;
+
+  const trimmed = signatureHeader.trim();
+
+  // Check HMAC-SHA256 (with or without "sha256=" prefix)
+  const expectedHex = crypto
+    .createHmac('sha256', secret)
+    .update(rawBody || '', 'utf8')
+    .digest('hex');
+
+  const candidateHex = trimmed.startsWith('sha256=') ? trimmed.slice(7) : trimmed;
+  if (candidateHex.length === expectedHex.length && /^[0-9a-f]+$/i.test(candidateHex)) {
+    const a = Buffer.from(candidateHex.toLowerCase(), 'utf8');
+    const b = Buffer.from(expectedHex.toLowerCase(), 'utf8');
+    if (crypto.timingSafeEqual(a, b)) return true;
+  }
+
+  // Optional plain bearer / shared secret fallback for simple deploy hooks
+  if (allowPlainSecret) {
+    const token = trimmed.replace(/^Bearer\s+/i, '');
+    const a = Buffer.from(token, 'utf8');
+    const b = Buffer.from(secret, 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  }
+
+  return false;
+}
 
 /**
  * Broadcasts an alert message to all active authorized WhatsApp group chats.
@@ -79,6 +115,17 @@ export function startWebhookServer(getSocket) {
 
         // ── 2. GitHub Webhook (/webhook/github) ───────────────────────────────
         if (url.pathname === '/webhook/github') {
+          const ghSecret = process.env.GITHUB_WEBHOOK_SECRET || '';
+          if (ghSecret) {
+            const sig = req.headers['x-hub-signature-256'];
+            if (!verifyHmacSignature(body, sig, ghSecret)) {
+              console.warn('[Server] 🚫 Rejected /webhook/github request: invalid X-Hub-Signature-256.');
+              res.writeHead(401, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Invalid webhook signature' }));
+              return;
+            }
+          }
+
           const event = req.headers['x-github-event'] || 'unknown';
 
           if (event === 'ping') {
@@ -162,6 +209,21 @@ export function startWebhookServer(getSocket) {
 
         // ── 3. Deployment Webhook (/webhook/deploy) ───────────────────────────
         if (url.pathname === '/webhook/deploy') {
+          const deploySecret = process.env.DEPLOY_WEBHOOK_SECRET || '';
+          if (deploySecret) {
+            const sig =
+              req.headers['x-deploy-signature'] ||
+              req.headers['x-hub-signature-256'] ||
+              req.headers['x-webhook-secret'] ||
+              req.headers['authorization'];
+            if (!verifyHmacSignature(body, sig, deploySecret, { allowPlainSecret: true })) {
+              console.warn('[Server] 🚫 Rejected /webhook/deploy request: invalid webhook signature.');
+              res.writeHead(401, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Invalid webhook signature' }));
+              return;
+            }
+          }
+
           const project = payload.project || payload.name || 'App';
           const env = payload.environment || payload.target || 'production';
           const deployUrl = payload.url || payload.deployment_url || '';

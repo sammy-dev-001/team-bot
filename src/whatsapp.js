@@ -154,8 +154,10 @@ export async function sendPollMessage(sockRef, jid, name, values, selectableCoun
       }
     }
     console.log(`[WhatsApp] 📊 Sent native poll to ${jid}: "${name}" (${validOptions.length} options)`);
+    return sent;
   } catch (err) {
     console.error('[sendPollMessage] Failed to send poll:', err.message);
+    return null;
   }
 }
 

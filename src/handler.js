@@ -32,11 +32,13 @@ import {
   findMemberByName,
   searchMembersBySkill,
   getMember,
+  resolveMemberIdentity,
   getMessageByMsgId,
   createReminder,
   saveCodeSnippet,
   searchCodeSnippets,
   getRecentAuditLogs,
+  logAudit,
   saveConversationTurn,
   saveResource,
   listResources,
@@ -47,6 +49,10 @@ import {
   isChatPaused,
   isChatAuthorized,
   forgetProject,
+  recordPollCreated,
+  getPollByMsgId,
+  recordPollVote,
+  recordReaction,
 } from './db.js';
 import { askAI, generateStandupBrief, transcribeAudioWithGroq, generateRecapDigest } from './ai.js';
 import { sendSafeMessage, sendPollMessage } from './whatsapp.js';
@@ -210,7 +216,7 @@ function getContextInfo(msg) {
  * Supports text, captions on images/videos/docs, stickers, voice notes, and polls.
  * Falls back to looking up the message in SQLite if content is empty or omitted.
  */
-function extractQuotedMessage(msg, botIds = null) {
+export function extractQuotedMessage(msg, botIds = null) {
   const ctx = getContextInfo(msg);
   if (!ctx || !ctx.quotedMessage) return null;
 
@@ -572,7 +578,7 @@ function extractAndSaveResources(remoteJid, text, senderName, senderJid) {
  * "Name: David, Role: Backend Dev, Stack: Node, Postgres"
  * or "I am Tayo, UI/UX Designer using Figma and Tailwind"
  */
-function parseMemberIntro(text) {
+export function parseMemberIntro(text) {
   if (!text || text.length < 5) return null;
 
   // Extract email if present anywhere in the text
@@ -613,6 +619,45 @@ function parseMemberIntro(text) {
   return null;
 }
 
+// ─── Unified "What's New" Changelog Builder (Single Source of Truth) ─────────
+
+/**
+ * Builds the canonical "What's New" / upgrade brief used by both `/whatsnew`
+ * and `/activate` re-activation so both messages never drift out of sync.
+ */
+export function buildWhatsNewMessage(botDisplayName = 'D', { isReactivation = false, chatName = '', isDM = false } = {}) {
+  const header = isReactivation
+    ? (isDM
+        ? `⚡ *${botDisplayName} is Back & Upgraded!* 🇳🇬✨\n━━━━━━━━━━━━━━━━━━━━━━━━━━\nHey *${chatName || 'teammate'}*! I'm re-activated and ready to roll.\n\n`
+        : `⚡ *${botDisplayName} is Re-Activated & Upgraded!* 🇳🇬🚀\n━━━━━━━━━━━━━━━━━━━━━━━━━━\nWhat's good *${chatName || 'squad'}*! I'm back, refreshed, and locked in with new superpowers.\n\n`)
+    : `🚀 *What's New in ${botDisplayName} 2.0* 🇳🇬✨\n━━━━━━━━━━━━━━━━━━━━━━━━━━\nHere are all the latest upgrades running in my system:\n\n`;
+
+  const body =
+    `👁️ *Quoted Message Vision:*\n` +
+    `• Swipe-reply to ANY previous message, bug report, or idea and tag @${botDisplayName} — I read the quoted message directly and answer with full context!\n\n` +
+    `🎥 *Video Analysis:*\n` +
+    `• Send or quote short demo videos, screen recordings, or UI walkthroughs (under 10 MB) — I watch and give feedback.\n\n` +
+    `🌅 *Personal Daily Game Plan (/myday) & Profile (/profile):*\n` +
+    `• */myday* — Prioritized daily focus of your overdue, in-flight & upcoming tasks.\n` +
+    `• */profile* — View everything I remember about you (name, email, role, stack, notes).\n\n` +
+    `🔍 *Teammate Skill Matchmaker (/whois):*\n` +
+    `• */whois [skill]* or ask "@${botDisplayName} who knows Docker?" to find the right teammate fast.\n\n` +
+    `🎙️ *Voice Note Meeting Recaps:*\n` +
+    `• Drop a voice note and ask "@${botDisplayName} recap this" for decisions, action items & deadlines.\n\n` +
+    `⚡ *Weekly Squad Vibe Check (/vibe):*\n` +
+    `• Interactive mid-week energy poll (auto-runs Thursdays 2:30 PM) — feeds into Friday's retro.\n\n` +
+    `🧠 *Multi-Group Isolation & Cleaner Tagging:*\n` +
+    `• Tasks, notes, deadlines & snippets are now cleanly isolated per group, with LID-safe tagging (no random phone numbers).\n\n` +
+    `🎛️ *Group Modes & Controls:*\n` +
+    `• */mode sprint | normal | quiet* · */pause* · */resume* · */forget project [name]*\n\n` +
+    `🎭 *Naija Slang, Sarcasm & Stickers:*\n` +
+    `• Natural Nigerian banter, sarcasm detection, and sticker reactions without forcing code talk.\n` +
+    `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+    `_Type */help* for all shortcuts, or tag @${botDisplayName} anytime!_ 💪🔥`;
+
+  return header + body;
+}
+
 // ─── Main handler ─────────────────────────────────────────────────────────────
 
 /**
@@ -624,20 +669,76 @@ function parseMemberIntro(text) {
  */
 export async function handleMessage(sock, msg) {
   const m = msg.message;
-  // Ignore reactions, protocol updates, poll interactions, and ephemeral notifications
-  if (
-    !m ||
-    m.reactionMessage ||
-    m.protocolMessage ||
-    m.pollUpdateMessage ||
-    m.senderKeyDistributionMessage
-  ) {
-    return;
-  }
-
   const remoteJid = msg.key.remoteJid;
   const isGroup = remoteJid?.endsWith('@g.us');
   const isDM = !isGroup;
+
+  // Handle lightweight reaction & poll vote tracking before filtering protocol events
+  if (!m) return;
+
+  if (m.reactionMessage) {
+    const senderJid = msg.key.participant || msg.key.remoteJid || msg.participant || '';
+    const senderName = msg.pushName || senderJid.split('@')[0];
+    const targetMsgId = m.reactionMessage.key?.id || '';
+    const emoji = m.reactionMessage.text || '';
+    if (emoji && targetMsgId) {
+      try {
+        recordReaction({
+          group_jid: remoteJid || '',
+          target_msg_id: targetMsgId,
+          sender_jid: senderJid,
+          sender_name: senderName,
+          emoji,
+        });
+        // Quietly audit 👍 / ✅ acknowledgements on messages referencing a task #ID
+        if (emoji === '👍' || emoji === '✅') {
+          const targetMsg = getMessageByMsgId(targetMsgId);
+          const taskMatch = targetMsg?.content?.match(/#(\d+)/);
+          if (taskMatch) {
+            logAudit({
+              action: 'REACTION_ACK',
+              entity_type: 'task',
+              entity_id: taskMatch[1],
+              details: `Reacted ${emoji} to task #${taskMatch[1]}`,
+              performed_by: senderName,
+              group_jid: remoteJid || '',
+            });
+          }
+        }
+      } catch (err) {
+        console.warn('[Handler] Reaction tracking notice:', err.message);
+      }
+    }
+    return;
+  }
+
+  if (m.pollUpdateMessage) {
+    const senderJid = msg.key.participant || msg.key.remoteJid || msg.participant || '';
+    const senderName = msg.pushName || senderJid.split('@')[0];
+    const pollMsgId = m.pollUpdateMessage.pollCreationMessageKey?.id || '';
+    if (pollMsgId && senderJid) {
+      try {
+        const trackedPoll = getPollByMsgId(pollMsgId);
+        if (trackedPoll) {
+          recordPollVote({
+            group_jid: remoteJid || trackedPoll.group_jid,
+            poll_msg_id: pollMsgId,
+            voter_jid: senderJid,
+            voter_name: senderName,
+            selected_options: 'voted',
+          });
+        }
+      } catch (err) {
+        console.warn('[Handler] Poll vote tracking notice:', err.message);
+      }
+    }
+    return;
+  }
+
+  // Ignore protocol updates and key distribution notifications
+  if (m.protocolMessage || m.senderKeyDistributionMessage) {
+    return;
+  }
 
   // ── Extract sender info ──────────────────────────────────────────────────
 
@@ -771,39 +872,11 @@ export async function handleMessage(sock, msg) {
 
     if (isGroup) {
       if (wasAlreadyAuthorized) {
-        // Re-activation in an existing squad: broadcast system upgrades & what's new
-        const reactivationMsg =
-          `⚡ *${botDisplayName} is Re-Activated & Upgraded!* 🇳🇬🚀\n` +
-          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-          `What's good *${chatName}*! I'm back, refreshed, and locked in with new superpowers to keep this squad moving at maximum speed.\n\n` +
-          `🔥 *Here is what's new in my brain:*\n\n` +
-          `👁️ *Quoted Message Vision:*\n` +
-          `• Swipe-reply to ANY previous message, bug report, or idea and tag @${botDisplayName} — I'll see what you quoted and answer directly!\n\n` +
-          `🎥 *Video Analysis:*\n` +
-          `• Send or quote short demo videos, screen recordings, or UI walkthroughs (under 10 MB) — I can watch and give feedback.\n\n` +
-          `🧠 *Long-Term Memory & Profile Vault:*\n` +
-          `• I remember everyone's email, full name, stack, and focus area permanently so nothing gets lost.\n\n` +
-          `🏷️ *Cleaner Tagging:*\n` +
-          `• Fixed the tagging bug — no more random DRC country code phone tags when assigning tasks.\n\n` +
-          `🎛️ *Squad Operating Modes (/mode):*\n` +
-          `• */mode sprint* — Hyper-active hackathon mode (I chime in on all bugs & discussions)\n` +
-          `• */mode normal* — Balanced everyday teammate (default)\n` +
-          `• */mode quiet* — Deep focus mode (I only speak when tagged @${botDisplayName})\n\n` +
-          `🔇 *Pause & Resume:*\n` +
-          `• Need private squad time? Use */pause* to silence me, and */resume* to wake me up.\n\n` +
-          `🗑️ *Project Reset:*\n` +
-          `• */forget project [name]* — Instantly wipe old tasks & deadlines for completed projects.\n\n` +
-          `🎭 *Better Nigerian Slang, Sarcasm & Stickers:*\n` +
-          `• I read stickers, memes, sarcasm, and Naija banter naturally without forcing everything into code talk.\n\n` +
-          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-          `⚡ *Quick Shortcuts:*\n` +
-          `• */tasks* — Open team tasks\n` +
-          `• */standup* — Daily brief\n` +
-          `• */countdown* — Live deadline clocks\n` +
-          `• */whatsnew* — See this update brief anytime\n` +
-          `• */help* — See all commands\n\n` +
-          `_Tag @${botDisplayName} or reply to any message — I dey for you. Let's build!_ 💪🔥`;
-
+        const reactivationMsg = buildWhatsNewMessage(botDisplayName, {
+          isReactivation: true,
+          chatName,
+          isDM: false,
+        });
         await sendSafeMessage(sock, remoteJid, reactivationMsg, msg);
         return;
       }
@@ -840,17 +913,11 @@ export async function handleMessage(sock, msg) {
       await sendSafeMessage(sock, remoteJid, welcome, msg);
     } else {
       if (wasAlreadyAuthorized) {
-        const reactivationDM =
-          `⚡ *${botDisplayName} is Back & Upgraded!* 🇳🇬✨\n` +
-          `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-          `Hey *${senderName}*! I'm re-activated and ready to roll.\n\n` +
-          `🔥 *Latest Superpowers in My Brain:*\n` +
-          `• 👁️ *Quote Vision:* Reply to any previous message and tag me — I read the quoted message directly.\n` +
-          `• 🎥 *Video Support:* Send demo videos or screen recordings (under 10 MB) — I watch and analyze them.\n` +
-          `• 🧠 *Profile Memory:* Tell me your email or what you're building — I save it permanently in your profile.\n` +
-          `• 🎭 *Sarcasm, Slang & Stickers:* Natural Naija banter, meme & sticker understanding.\n\n` +
-          `Type */mytasks*, */whatsnew*, or */help*. What are we cooking today? 🚀`;
-
+        const reactivationDM = buildWhatsNewMessage(botDisplayName, {
+          isReactivation: true,
+          chatName: senderName,
+          isDM: true,
+        });
         await sendSafeMessage(sock, remoteJid, reactivationDM, msg);
         return;
       }
@@ -933,6 +1000,7 @@ export async function handleMessage(sock, msg) {
       `*⚡ Fast Commands (Instant Response):*\n` +
       `• */whatsnew* — View D's latest features, upgrades & changelog\n` +
       `• */myday* — Your prioritized daily focus & game plan for today\n` +
+      `• */profile* — View what D remembers about you (name, email, role, stack)\n` +
       `• */whois [skill]* — Find teammates who know a specific tech, stack or tool\n` +
       `• */activate* — Register & bring bot to life in a group or DM\n` +
       `• */tasks* — View all active open team tasks\n` +
@@ -978,43 +1046,40 @@ export async function handleMessage(sock, msg) {
   // What's new / changelog command
   if (isCommand('whatsnew') || isCommand('updates') || isCommand('changelog')) {
     const botDisplayName = process.env.BOT_NAME || 'D';
-    const updatesMsg =
-      `🚀 *What's New in ${botDisplayName} 2.0* 🇳🇬✨\n` +
-      `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-      `Here are all the latest upgrades running in my system:\n\n` +
-      `👁️ *1. Quoted Message Vision*\n` +
-      `• Swipe-reply to any previous message, code snippet, or bug in chat and tag @${botDisplayName}.\n` +
-      `• I now read the replied message directly and answer with full context!\n\n` +
-      `🎥 *2. Video Analysis*\n` +
-      `• Send or quote short videos (screen recordings, UI demos, walkthroughs, or memes under 10 MB).\n` +
-      `• I can watch and break down what is happening.\n\n` +
-      `🧠 *3. Full Profile Memory & Email Storage*\n` +
-      `• I permanently remember everyone's email, full name, and notes in the Team Directory.\n` +
-      `• Multi-turn conversation memory expanded to 8 turns for smoother, deeper context.\n\n` +
-      `🏷️ *4. Clean Member Tagging*\n` +
-      `• Fixed the phone number tagging bug — no more random DRC numbers from internal WhatsApp LIDs.\n\n` +
-      `🎛️ *5. Group Operating Modes (/mode)*\n` +
-      `• */mode sprint* — Hyper-active for crunch times & hackathons\n` +
-      `• */mode normal* — Balanced everyday teammate (default)\n` +
-      `• */mode quiet* — Speaks ONLY when tagged @${botDisplayName}\n\n` +
-      `🔇 *6. Pause & Resume Controls*\n` +
-      `• */pause* — Silence me temporarily\n` +
-      `• */resume* — Wake me back up\n\n` +
-      `🗑️ *7. Project Forgetting*\n` +
-      `• */forget project [name]* — Wipe out old tasks, deadlines & notes for finished projects\n\n` +
-      `🎭 *8. Nigerian Slang, Sarcasm & Stickers*\n` +
-      `• Authentic Naija tech ecosystem vibe, sarcasm detection, and sticker reaction understanding.\n` +
-      `• Natural, human replies without forcing everything into coding jargon.\n` +
-      `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-      `_Type */help* for all shortcuts, or tag @${botDisplayName} anytime!_ 🔥`;
-
+    const updatesMsg = buildWhatsNewMessage(botDisplayName, { isReactivation: false });
     await sendSafeMessage(sock, remoteJid, updatesMsg, msg);
+    return;
+  }
+
+  // /profile — Inspect what D remembers about the sender (LID-safe)
+  if (isCommand('profile') || isCommand('myprofile') || isCommand('me')) {
+    const member = resolveMemberIdentity(senderJid, senderName);
+    const myTasks = getTasksByMember(senderJid, senderName, remoteJid);
+    const openCount = myTasks.filter((t) => t.status !== 'done').length;
+    const isPhone = senderJid.endsWith('@s.whatsapp.net');
+
+    const profileMsg =
+      `👤 *Your Squad Profile*\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+      `• *Name:* ${member?.name || senderName}\n` +
+      (member?.aliases ? `• *Aliases:* ${member.aliases}\n` : '') +
+      `• *Email:* ${member?.email || '_Not saved yet_'}\n` +
+      `• *Role:* ${member?.role || '_Not set yet_'}\n` +
+      `• *Skills / Stack:* ${member?.skills || '_Not set yet_'}\n` +
+      `• *Current Focus:* ${member?.bio_notes || '_Not set yet_'}\n` +
+      (member?.extra_info ? `• *Extra Notes:* ${member.extra_info}\n` : '') +
+      `• *Open Tasks:* ${openCount}\n` +
+      `• *Tag Mode:* ${isPhone ? `@${senderJid.split('@')[0]} (Phone tag active)` : `${member?.name || senderName} (Name-only — WhatsApp privacy LID)`}\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+      `_Want to update anything? Just tell @${process.env.BOT_NAME || 'D'} e.g. "My email is dev@company.com and I'm working on the payment API"._ 🚀`;
+
+    await sendSafeMessage(sock, remoteJid, profileMsg, msg);
     return;
   }
 
   // Active tasks command
   if (isCommand('tasks')) {
-    const tasks = getOpenTasks();
+    const tasks = getOpenTasks(remoteJid);
     if (tasks.length === 0) {
       await sendSafeMessage(sock, remoteJid, '🎉 *No open tasks!* The board is completely clear.', msg);
       return;
@@ -1045,7 +1110,7 @@ export async function handleMessage(sock, msg) {
 
   // Upcoming deadlines command
   if (isCommand('deadlines')) {
-    const deadlines = listDeadlines({ upcomingOnly: true });
+    const deadlines = listDeadlines({ upcomingOnly: true, group_jid: remoteJid });
     if (deadlines.length === 0) {
       await sendSafeMessage(sock, remoteJid, '📅 *No upcoming deadlines recorded.*', msg);
       return;
@@ -1067,7 +1132,7 @@ export async function handleMessage(sock, msg) {
     const query = text
       .replace(/^(\/notes|@bot\s+notes|\/bot\s+notes|@[a-zA-Z0-9_]+\s+notes|\/[a-zA-Z0-9_]+\s+notes)\s*/i, '')
       .trim();
-    const notes = searchProjectNotes(query);
+    const notes = searchProjectNotes(query, remoteJid);
     if (notes.length === 0) {
       await sendSafeMessage(
         sock,
@@ -1098,8 +1163,8 @@ export async function handleMessage(sock, msg) {
     const uptimeStr = `${hours}h ${minutes}m ${seconds}s`;
 
     const membersCount = getAllMembers().length;
-    const openTasksCount = getOpenTasks().length;
-    const deadlinesCount = listDeadlines({ upcomingOnly: true }).length;
+    const openTasksCount = getOpenTasks(remoteJid).length;
+    const deadlinesCount = listDeadlines({ upcomingOnly: true, group_jid: remoteJid }).length;
 
     const reply =
       `🤖 *${process.env.BOT_NAME || 'D'} Status & Health* 🟢\n\n` +
@@ -1119,8 +1184,8 @@ export async function handleMessage(sock, msg) {
     await sendSafeMessage(sock, remoteJid, '⏳ _Generating on-demand standup brief… make we check the board sharp sharp._', msg);
     try {
       const last24h = getMessagesSince(remoteJid, 24);
-      const openTasks = getOpenTasks();
-      const deadlines = getUpcomingDeadlines();
+      const openTasks = getOpenTasks(remoteJid);
+      const deadlines = getUpcomingDeadlines(remoteJid);
       const brief = await generateStandupBrief(remoteJid, last24h, openTasks, deadlines);
       const mentions = openTasks.map((t) => t.assigned_to_jid).filter(Boolean);
       await sendSafeMessage(sock, remoteJid, brief, msg, mentions);
@@ -1223,7 +1288,7 @@ export async function handleMessage(sock, msg) {
   // /mytasks — personal task list (works in DM and group)
   if (isCommand('mytasks')) {
     const myJid = senderJid;
-    const myTasks = getTasksByMember(myJid, senderName);
+    const myTasks = getTasksByMember(myJid, senderName, remoteJid);
     if (myTasks.length === 0) {
       await sendSafeMessage(sock, remoteJid, `🎉 *No tasks assigned to you!* The board is clear for you right now.`, msg);
     } else {
@@ -1247,12 +1312,12 @@ export async function handleMessage(sock, msg) {
 
   // /myday — prioritized personal daily game plan (Feature 2)
   if (isCommand('myday')) {
-    const myTasks = getTasksByMember(senderJid, senderName);
+    const myTasks = getTasksByMember(senderJid, senderName, remoteJid);
     const open = myTasks.filter((t) => t.status !== 'done');
     const overdue = open.filter((t) => t.due_date && new Date(t.due_date).getTime() < Date.now());
     const inProgress = open.filter((t) => t.status === 'in_progress');
     const blocked = open.filter((t) => t.status === 'blocked');
-    const upcomingDeadlines = getUpcomingDeadlines().slice(0, 3);
+    const upcomingDeadlines = getUpcomingDeadlines(remoteJid).slice(0, 3);
 
     const tz = process.env.TIMEZONE || 'Africa/Lagos';
     const dateStr = new Intl.DateTimeFormat('en-NG', {
@@ -1394,7 +1459,7 @@ export async function handleMessage(sock, msg) {
 
   // /overdue — show all overdue tasks
   if (isCommand('overdue')) {
-    const overdue = getOverdueTasks();
+    const overdue = getOverdueTasks(remoteJid);
     if (overdue.length === 0) {
       await sendSafeMessage(sock, remoteJid, `✅ *No overdue tasks!* Everything is on track.`, msg);
     } else {
@@ -1413,7 +1478,7 @@ export async function handleMessage(sock, msg) {
 
   // /blocked — show all blocked tasks
   if (isCommand('blocked')) {
-    const blocked = getBlockedTasks();
+    const blocked = getBlockedTasks(remoteJid);
     if (blocked.length === 0) {
       await sendSafeMessage(sock, remoteJid, `✅ *No blocked tasks right now!*`, msg);
     } else {
@@ -1429,7 +1494,7 @@ export async function handleMessage(sock, msg) {
 
   // /countdown — Live countdown timers for deadlines
   if (isCommand('countdown')) {
-    const deadlines = listDeadlines({ upcomingOnly: true });
+    const deadlines = listDeadlines({ upcomingOnly: true, group_jid: remoteJid });
     if (deadlines.length === 0) {
       await sendSafeMessage(sock, remoteJid, '📅 *No upcoming deadlines on the radar!*', msg);
       return;
@@ -1460,7 +1525,10 @@ export async function handleMessage(sock, msg) {
     if (matches.length >= 3) {
       const question = matches[0][1] || matches[0][2];
       const options = matches.slice(1).map((m) => (m[1] || m[2]).trim()).filter(Boolean);
-      await sendPollMessage(sock, remoteJid, question, options);
+      const sent = await sendPollMessage(sock, remoteJid, question, options);
+      if (sent?.key?.id) {
+        recordPollCreated({ group_jid: remoteJid, poll_msg_id: sent.key.id, question, options, poll_type: 'general' });
+      }
     } else {
       await sendSafeMessage(
         sock, remoteJid,
@@ -1473,19 +1541,24 @@ export async function handleMessage(sock, msg) {
 
   // /vibe or /vibecheck — Launch squad vibe & burnout check poll (Feature 5)
   if (isCommand('vibe') || isCommand('vibecheck')) {
-    await sendPollMessage(
-      sock,
-      remoteJid,
-      '⚡ Squad Vibe Check: How is sprint energy looking?',
-      [
-        '🔥 Cooking with gas (On track)',
-        '💻 Head down in the code',
-        '☕ Need more coffee / energy',
-        '🛑 Blocked & stressed',
-        '🏖️ Chilling, tasks cleared',
-      ],
-      1
-    );
+    const vibeQuestion = '⚡ Squad Vibe Check: How is sprint energy looking?';
+    const vibeOptions = [
+      '🔥 Cooking with gas (On track)',
+      '💻 Head down in the code',
+      '☕ Need more coffee / energy',
+      '🛑 Blocked & stressed',
+      '🏖️ Chilling, tasks cleared',
+    ];
+    const sent = await sendPollMessage(sock, remoteJid, vibeQuestion, vibeOptions, 1);
+    if (sent?.key?.id) {
+      recordPollCreated({
+        group_jid: remoteJid,
+        poll_msg_id: sent.key.id,
+        question: vibeQuestion,
+        options: vibeOptions,
+        poll_type: 'vibe',
+      });
+    }
     return;
   }
   if (isCommandWithArg('remind')) {
@@ -1541,6 +1614,7 @@ export async function handleMessage(sock, msg) {
           language: lang,
           code,
           added_by: senderName,
+          group_jid: remoteJid,
         });
         await sendSafeMessage(
           sock, remoteJid,
@@ -1558,7 +1632,7 @@ export async function handleMessage(sock, msg) {
     }
 
     // Search snippets
-    const results = searchCodeSnippets(raw);
+    const results = searchCodeSnippets(raw, remoteJid);
     if (results.length === 0) {
       await sendSafeMessage(sock, remoteJid, `🔍 No code snippets found${raw ? ` matching "${raw}"` : ''}.`, msg);
     } else {
@@ -1573,7 +1647,7 @@ export async function handleMessage(sock, msg) {
 
   // /audit — view recent system audit logs
   if (isCommand('audit') || isCommand('logs')) {
-    const logs = getRecentAuditLogs(10);
+    const logs = getRecentAuditLogs(10, remoteJid);
     if (logs.length === 0) {
       await sendSafeMessage(sock, remoteJid, '📋 *Audit log is currently empty.*', msg);
     } else {
@@ -1622,7 +1696,7 @@ export async function handleMessage(sock, msg) {
       );
       return;
     }
-    const counts = forgetProject(projectName);
+    const counts = forgetProject(projectName, remoteJid);
     const total = counts.tasks + counts.deadlines + counts.notes + counts.resources;
     if (total === 0) {
       await sendSafeMessage(

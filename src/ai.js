@@ -413,7 +413,7 @@ function executeTool(name, args, pendingDms = null, meta = {}) {
       return { success: true, member: result };
     }
     case 'assign_task': {
-      const task = createTask(args);
+      const task = createTask({ ...args, group_jid: meta.chatJid || '' });
       // Queue a DM notification to the assigned member
       if (pendingDms && args.assigned_to_jid && args.assigned_to_jid.endsWith('@s.whatsapp.net')) {
         const name = args.assigned_to_name || 'teammate';
@@ -451,15 +451,15 @@ function executeTool(name, args, pendingDms = null, meta = {}) {
       return deleted ? { success: true, deleted } : { success: false, error: 'Task not found' };
     }
     case 'list_tasks': {
-      const tasks = listTasks(args);
+      const tasks = listTasks({ ...args, group_jid: meta.chatJid || '' });
       return { success: true, tasks, count: tasks.length };
     }
     case 'add_deadline': {
-      const deadline = addDeadline(args);
+      const deadline = addDeadline({ ...args, group_jid: meta.chatJid || '' });
       return { success: true, deadline };
     }
     case 'list_deadlines': {
-      const deadlines = listDeadlines({ upcomingOnly: args.upcoming_only !== false });
+      const deadlines = listDeadlines({ upcomingOnly: args.upcoming_only !== false, group_jid: meta.chatJid || '' });
       return { success: true, deadlines, count: deadlines.length };
     }
     case 'delete_deadline': {
@@ -467,27 +467,27 @@ function executeTool(name, args, pendingDms = null, meta = {}) {
       return deleted ? { success: true, deleted } : { success: false, error: 'Deadline not found' };
     }
     case 'save_project_note': {
-      const note = saveProjectNote(args);
+      const note = saveProjectNote({ ...args, group_jid: meta.chatJid || '' });
       return { success: true, note };
     }
     case 'get_project_notes': {
-      const notes = searchProjectNotes(args.keyword || '');
+      const notes = searchProjectNotes(args.keyword || '', meta.chatJid || '');
       return { success: true, notes, count: notes.length };
     }
     case 'search_chat_history': {
-      const results = searchChatHistory(args);
+      const results = searchChatHistory({ ...args, group_jid: meta.chatJid || '' });
       return { success: true, ...results };
     }
     case 'get_overdue_tasks': {
-      const tasks = getOverdueTasks();
+      const tasks = getOverdueTasks(meta.chatJid || '');
       return { success: true, tasks, count: tasks.length };
     }
     case 'get_blocked_tasks': {
-      const tasks = getBlockedTasks();
+      const tasks = getBlockedTasks(meta.chatJid || '');
       return { success: true, tasks, count: tasks.length };
     }
     case 'get_member_activity': {
-      const stats = getMemberActivityStats(args.days || 7);
+      const stats = getMemberActivityStats(args.days || 7, meta.chatJid || '');
       return { success: true, stats, days: args.days || 7 };
     }
     case 'set_reminder': {
@@ -508,11 +508,12 @@ function executeTool(name, args, pendingDms = null, meta = {}) {
         code: args.code,
         description: args.description || '',
         added_by: meta.senderName || '',
+        group_jid: meta.chatJid || '',
       });
       return { success: true, snippet };
     }
     case 'search_code_snippets': {
-      const snippets = searchCodeSnippets(args.keyword || '');
+      const snippets = searchCodeSnippets(args.keyword || '', meta.chatJid || '');
       return { success: true, snippets, count: snippets.length };
     }
     case 'create_poll': {
@@ -563,12 +564,12 @@ function executeTool(name, args, pendingDms = null, meta = {}) {
     case 'get_my_day': {
       const jid = meta.senderJid;
       const name = args.member_name || meta.senderName || '';
-      const tasks = getTasksByMember(jid, name);
+      const tasks = getTasksByMember(jid, name, meta.chatJid || '');
       const open = tasks.filter((t) => t.status !== 'done');
       const overdue = open.filter((t) => t.due_date && new Date(t.due_date).getTime() < Date.now());
       const inProgress = open.filter((t) => t.status === 'in_progress');
       const blocked = open.filter((t) => t.status === 'blocked');
-      const deadlines = getUpcomingDeadlines().slice(0, 3);
+      const deadlines = getUpcomingDeadlines(meta.chatJid || '').slice(0, 3);
       return {
         member_name: name,
         total_open: open.length,
@@ -616,8 +617,8 @@ function buildSystemPrompt(groupJid) {
         .join('\n')
     : '  (No members registered yet)';
 
-  // Open tasks
-  const openTasks = getOpenTasks();
+  // Open tasks (scoped to this group when in a group chat)
+  const openTasks = getOpenTasks(groupJid);
   const taskLines = openTasks.length
     ? openTasks
         .map(
@@ -627,8 +628,8 @@ function buildSystemPrompt(groupJid) {
         .join('\n')
     : '  (No open tasks)';
 
-  // Upcoming deadlines with countdown widget
-  const deadlines = getUpcomingDeadlines();
+  // Upcoming deadlines with countdown widget (scoped to this group)
+  const deadlines = getUpcomingDeadlines(groupJid);
   const deadlineLines = deadlines.length
     ? deadlines
         .map((d) => {
@@ -1458,7 +1459,7 @@ export async function generateAdminBriefing(adminName, myTasks, overdueTasks, to
 /**
  * Generates a weekly velocity and team retrospective report for Friday 5:00 PM.
  */
-export async function generateWeeklyVelocityReport(groupJid, completedThisWeek, createdThisWeek, openTasks, activityStats) {
+export async function generateWeeklyVelocityReport(groupJid, completedThisWeek, createdThisWeek, openTasks, activityStats, vibeSummary = null) {
   const systemPrompt = buildSystemPrompt(groupJid);
 
   const completedCount = completedThisWeek.length;
@@ -1467,6 +1468,9 @@ export async function generateWeeklyVelocityReport(groupJid, completedThisWeek, 
 
   const completedLines = completedThisWeek.slice(0, 10).map((t) => `• #${t.id} "${t.title}" (by ${t.assigned_to_name || 'Team'})`).join('\n') || 'None recorded this week.';
   const topContributors = activityStats.slice(0, 5).map((s) => `• ${s.sender_name}: ${s.message_count} messages`).join('\n') || 'N/A';
+  const vibeBlock = vibeSummary && vibeSummary.total_voters > 0
+    ? `\n- Mid-week Squad Vibe Check ("${vibeSummary.question}"): ${vibeSummary.total_voters} teammate(s) checked in.`
+    : '';
 
   const prompt = `Generate a *Friday Weekly Team Velocity & Retrospective Report* for the tech squad.
 Stats for this week:
@@ -1476,14 +1480,14 @@ Stats for this week:
 - Completed tasks list:
 ${completedLines}
 - Top active contributors:
-${topContributors}
+${topContributors}${vibeBlock}
 
 Structure the weekly report:
 1. *🎉 Friday Wrap-Up & Velocity Report* — Warm weekend kickoff greeting.
 2. *📊 The Numbers* — Completed vs Created vs Open backlog.
 3. *🏆 Wins of the Week* — Celebrate completed deliverables and shout out top movers.
-4. *👀 The Carryover* — Honest look at what's rolling over into next week and who needs to hit the ground running on Monday.
-5. High-energy closing wishing everyone a restful weekend or productive hackathon sprint.
+4. *👀 The Carryover* — Honest look at what's rolling over into next week and who needs to hit the ground running on Monday.${vibeSummary && vibeSummary.total_voters > 0 ? '\n5. *⚡ Squad Energy Check* — Brief nod to this week\'s vibe check participation and encouraging balance/recovery if needed.' : ''}
+6. High-energy closing wishing everyone a restful weekend or productive hackathon sprint.
 
 Tone: Senior tech lead who celebrates wins, keeps standards high, and boosts morale. Under 300 words.`;
 
