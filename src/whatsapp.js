@@ -5,12 +5,14 @@
 //  native @mention injection, and group-JID discovery helper.
 // ─────────────────────────────────────────────────────────────────────────────
 
+import crypto from 'crypto';
 import {
   makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
   jidNormalizedUser,
+  proto,
 } from '@whiskeysockets/baileys';
 import qrcode from 'qrcode-terminal';
 import pino from 'pino';
@@ -139,11 +141,13 @@ export async function sendPollMessage(sockRef, jid, name, values, selectableCoun
       console.warn('[sendPollMessage] Polls require at least 2 options.');
       return;
     }
+    const messageSecret = crypto.randomBytes(32);
     const sent = await sockRef.sendMessage(jid, {
       poll: {
         name,
         values: validOptions,
         selectableCount: Math.max(1, Math.min(selectableCount, validOptions.length)),
+        messageSecret,
       },
     });
     if (sent?.key?.id) {
@@ -152,12 +156,117 @@ export async function sendPollMessage(sockRef, jid, name, values, selectableCoun
         const oldest = botSentMessageIds.values().next().value;
         botSentMessageIds.delete(oldest);
       }
+      sent._messageSecretBase64 = messageSecret.toString('base64');
     }
     console.log(`[WhatsApp] 📊 Sent native poll to ${jid}: "${name}" (${validOptions.length} options)`);
     return sent;
   } catch (err) {
     console.error('[sendPollMessage] Failed to send poll:', err.message);
     return null;
+  }
+}
+
+/**
+ * Encrypts a WhatsApp poll vote using the exact AES-256-GCM + HKDF/HMAC-SHA256
+ * protocol verified against Baileys' `decryptPollVote`.
+ */
+export function encryptPollVote(selectedOptionNames, { pollCreatorJid, pollMsgId, pollEncKey, voterJid }) {
+  const keyBuf = Buffer.isBuffer(pollEncKey)
+    ? pollEncKey
+    : pollEncKey instanceof Uint8Array
+    ? Buffer.from(pollEncKey)
+    : Buffer.from(String(pollEncKey), 'base64');
+
+  const sign = Buffer.concat([
+    Buffer.from(pollMsgId),
+    Buffer.from(pollCreatorJid),
+    Buffer.from(voterJid),
+    Buffer.from('Poll Vote'),
+    new Uint8Array([1]),
+  ]);
+
+  const key0 = crypto.createHmac('sha256', new Uint8Array(32)).update(keyBuf).digest();
+  const encKey = crypto.createHmac('sha256', key0).update(sign).digest();
+  const aad = Buffer.from(`${pollMsgId}\u0000${voterJid}`);
+
+  const selectedOptions = (Array.isArray(selectedOptionNames) ? selectedOptionNames : [selectedOptionNames])
+    .map((opt) => String(opt).trim())
+    .filter(Boolean)
+    .map((opt) => crypto.createHash('sha256').update(opt, 'utf8').digest());
+
+  const plaintext = proto.Message.PollVoteMessage.encode({ selectedOptions }).finish();
+  const encIv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', encKey, encIv);
+  cipher.setAAD(aad);
+  const encPayload = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+
+  return { encPayload, encIv };
+}
+
+/**
+ * Cast a real native WhatsApp vote in a poll using its saved `messageSecret`.
+ */
+export async function voteInPoll(
+  sockRef,
+  { groupJid, pollMsgId, pollCreatorJid, pollFromMe = false, pollEncKeyBase64, selectedOptions }
+) {
+  if (!sockRef) {
+    console.error('[voteInPoll] Socket not available yet.');
+    return { success: false, error: 'Socket not ready' };
+  }
+  if (!pollEncKeyBase64 || !pollMsgId || !groupJid) {
+    return { success: false, error: 'Missing poll encryption key or message ID' };
+  }
+
+  try {
+    await randomDelay(1000, 2200);
+
+    const voterJid = jidNormalizedUser(sockRef.user?.id || '');
+    const normalizedCreator = pollFromMe
+      ? voterJid
+      : jidNormalizedUser(pollCreatorJid || groupJid);
+
+    const { encPayload, encIv } = encryptPollVote(selectedOptions, {
+      pollCreatorJid: normalizedCreator,
+      pollMsgId,
+      pollEncKey: pollEncKeyBase64,
+      voterJid,
+    });
+
+    const pollCreationMessageKey = {
+      remoteJid: groupJid,
+      fromMe: !!pollFromMe,
+      id: pollMsgId,
+      ...(groupJid.endsWith('@g.us') && !pollFromMe && normalizedCreator
+        ? { participant: normalizedCreator }
+        : {}),
+    };
+
+    const messageContent = {
+      pollUpdateMessage: {
+        pollCreationMessageKey,
+        vote: {
+          encPayload,
+          encIv,
+        },
+        senderTimestampMs: Date.now(),
+      },
+    };
+
+    const msgId = await sockRef.relayMessage(groupJid, messageContent, {});
+    if (msgId) {
+      botSentMessageIds.add(msgId);
+      if (botSentMessageIds.size > 200) {
+        const oldest = botSentMessageIds.values().next().value;
+        botSentMessageIds.delete(oldest);
+      }
+    }
+
+    console.log(`[WhatsApp] 🗳️ Cast vote in poll ${pollMsgId} (${groupJid}): ${JSON.stringify(selectedOptions)}`);
+    return { success: true, msgId };
+  } catch (err) {
+    console.error('[voteInPoll] Failed to cast poll vote:', err.message);
+    return { success: false, error: err.message };
   }
 }
 

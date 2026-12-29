@@ -9,6 +9,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
+import { decryptPollVote } from '@whiskeysockets/baileys';
+
 import db, {
   upsertMember,
   resolveMemberIdentity,
@@ -25,11 +27,13 @@ import db, {
   searchCodeSnippets,
   recordPollCreated,
   getPollByMsgId,
+  getLatestPoll,
   recordPollVote,
   getRecentVibeSummary,
   recordReaction,
 } from '../src/db.js';
 import { verifyHmacSignature } from '../src/server.js';
+import { encryptPollVote } from '../src/whatsapp.js';
 import { parseMemberIntro, extractQuotedMessage, buildWhatsNewMessage } from '../src/handler.js';
 
 const GROUP_A = '__smoke_group_a__@g.us';
@@ -185,4 +189,44 @@ test('parseMemberIntro, extractQuotedMessage, and buildWhatsNewMessage work clea
   assert.ok(whatsNew.includes('Test Squad'));
   assert.ok(whatsNew.includes('/profile'));
   assert.ok(whatsNew.includes('/myday'));
+});
+
+test('Poll vote encryption round-trips cleanly with Baileys decryptPollVote and DB secret storage', () => {
+  const secret = crypto.randomBytes(32);
+  const pollCreatorJid = '2348012345678@s.whatsapp.net';
+  const voterJid = '2348099999999@s.whatsapp.net';
+
+  recordPollCreated({
+    group_jid: GROUP_A,
+    poll_msg_id: TEST_POLL_ID,
+    question: 'DB Choice?',
+    options: ['PostgreSQL', 'SQLite'],
+    poll_type: 'general',
+    creator_jid: pollCreatorJid,
+    from_me: false,
+    message_secret: secret,
+    selectable_count: 1,
+  });
+
+  const latest = getLatestPoll(GROUP_A);
+  assert.equal(latest.poll_msg_id, TEST_POLL_ID);
+  assert.equal(latest.message_secret, secret.toString('base64'));
+
+  const encrypted = encryptPollVote(['PostgreSQL'], {
+    pollCreatorJid,
+    pollMsgId: TEST_POLL_ID,
+    pollEncKey: latest.message_secret,
+    voterJid,
+  });
+
+  const decrypted = decryptPollVote(encrypted, {
+    pollCreatorJid,
+    pollMsgId: TEST_POLL_ID,
+    pollEncKey: secret,
+    voterJid,
+  });
+
+  const expectedHash = crypto.createHash('sha256').update('PostgreSQL', 'utf8').digest();
+  assert.equal(decrypted.selectedOptions.length, 1);
+  assert.deepEqual(Buffer.from(decrypted.selectedOptions[0]), expectedHash);
 });

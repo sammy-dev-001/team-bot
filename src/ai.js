@@ -37,6 +37,8 @@ import {
   listResources,
   getTasksByMember,
   searchMembersBySkill,
+  getPollByMsgId,
+  getLatestPoll,
 } from './db.js';
 
 // ─── Client ──────────────────────────────────────────────────────────────────
@@ -360,6 +362,26 @@ const TOOLS = [
           },
         },
       },
+      {
+        name: 'vote_in_poll',
+        description:
+          'Cast a real native WhatsApp vote in a poll. Call this when someone asks you to vote in a poll (e.g. replying to a poll with "@D vote", "@D pick one", or "@D vote for Option X"). You MUST pass the exact option text from the poll options list.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            poll_msg_id: {
+              type: 'STRING',
+              description: 'The WhatsApp poll message ID (provided in the quoted poll context). Leave empty to vote in the most recent poll in this chat.',
+            },
+            selected_options: {
+              type: 'ARRAY',
+              items: { type: 'STRING' },
+              description: 'Array of 1 or more exact option labels from the poll to vote for (respect single-choice polls by passing 1 item).',
+            },
+          },
+          required: ['selected_options'],
+        },
+      },
     ],
   },
 ];
@@ -580,6 +602,69 @@ function executeTool(name, args, pendingDms = null, meta = {}) {
         upcoming_deadlines: deadlines.map((d) => ({ title: d.title, due_date: d.due_date })),
       };
     }
+    case 'vote_in_poll': {
+      const poll = args.poll_msg_id
+        ? getPollByMsgId(args.poll_msg_id)
+        : getLatestPoll(meta.chatJid);
+
+      if (!poll) {
+        return {
+          success: false,
+          error: 'Could not find that poll in my records. If it was posted before I was upgraded, I can still tell you my pick in chat.',
+        };
+      }
+
+      if (!poll.message_secret) {
+        return {
+          success: false,
+          error: 'This poll was created before native poll voting was enabled (no encryption secret stored), so I cannot tap it directly — share your pick in chat instead.',
+        };
+      }
+
+      let validOptions = [];
+      try { validOptions = JSON.parse(poll.options_json || '[]'); } catch { validOptions = []; }
+
+      const requested = Array.isArray(args.selected_options) ? args.selected_options : [args.selected_options];
+      const matched = [];
+      for (const reqOpt of requested) {
+        const clean = String(reqOpt || '').trim();
+        if (!clean) continue;
+        // Exact match first, then case-insensitive, then partial match
+        const exact = validOptions.find((o) => o === clean)
+          || validOptions.find((o) => o.toLowerCase() === clean.toLowerCase())
+          || validOptions.find((o) => o.toLowerCase().includes(clean.toLowerCase()) || clean.toLowerCase().includes(o.toLowerCase()));
+        if (exact && !matched.includes(exact)) {
+          matched.push(exact);
+        }
+      }
+
+      if (matched.length === 0) {
+        return {
+          success: false,
+          error: `None of the selected options matched the poll's options: ${validOptions.join(', ')}`,
+        };
+      }
+
+      const maxSelectable = poll.selectable_count || 1;
+      const finalOptions = matched.slice(0, maxSelectable);
+
+      if (meta.pollVotes) {
+        meta.pollVotes.push({
+          groupJid: poll.group_jid || meta.chatJid,
+          pollMsgId: poll.poll_msg_id,
+          pollCreatorJid: poll.creator_jid,
+          pollFromMe: !!poll.from_me,
+          pollEncKeyBase64: poll.message_secret,
+          selectedOptions: finalOptions,
+        });
+      }
+
+      return {
+        success: true,
+        question: poll.question,
+        voted_options: finalOptions,
+      };
+    }
     default:
       return { success: false, error: `Unknown tool: ${name}` };
   }
@@ -752,6 +837,10 @@ You have access to the last 30 messages in immediate context, plus the permanent
 ═══ PERSONAL DAILY FOCUS (/myday) ═══
 • When a user asks "what should I focus on today?", "plan my day", or runs /myday:
   Call get_my_day to retrieve their open tasks, overdue blockers, and deadlines. Give them a sharp, prioritized 3-part game plan with genuine encouragement.
+
+═══ POLL VOTING ═══
+• When someone asks you to vote in a poll (e.g. replying to a poll with "@D vote", "@D pick one", or "@D vote for X"), call vote_in_poll with the poll_msg_id (if shown in the prompt) and your chosen option(s) matching the exact option text. Then drop a brief, natural comment explaining your pick.
+• If vote_in_poll reports that the poll predates native voting (no stored secret), don't panic — simply tell them you can't tap older polls from before the upgrade, and state your pick clearly in chat!
 
 ═══ STICKER & MEME INTELLIGENCE ═══
 • When a sticker arrives, understand it as a social/emotional signal — a reaction, a mood, a joke, a flex, a vibe.
@@ -949,7 +1038,8 @@ async function askAIOpenAI({ endpoint, apiKey, model, systemPrompt, userMessage,
   let finalText = '';
   const pendingDms = [];
   const polls = [];
-  const toolMeta = { ...meta, chatJid: meta.chatJid, polls };
+  const pollVotes = [];
+  const toolMeta = { ...meta, chatJid: meta.chatJid, polls, pollVotes };
   const MAX_ITERATIONS = 8;
 
   for (let i = 0; i < MAX_ITERATIONS; i++) {
@@ -1007,6 +1097,7 @@ async function askAIOpenAI({ endpoint, apiKey, model, systemPrompt, userMessage,
     text: finalText || '_Omo, my brain glitched for a second 🤯 Abeg try again._',
     pendingDms,
     polls,
+    pollVotes,
   };
 }
 
@@ -1044,7 +1135,8 @@ async function askAIGemini(groupJid, systemPrompt, userMessage, mediaData, meta 
   let finalText = '';
   const pendingDms = [];
   const polls = [];
-  const toolMeta = { ...meta, chatJid: groupJid, polls };
+  const pollVotes = [];
+  const toolMeta = { ...meta, chatJid: groupJid, polls, pollVotes };
   const MAX_ITERATIONS = 8;
 
   for (let i = 0; i < MAX_ITERATIONS; i++) {
@@ -1099,6 +1191,7 @@ async function askAIGemini(groupJid, systemPrompt, userMessage, mediaData, meta 
     text: finalText || '_Omo, my brain glitched for a second 🤯 Abeg try again._',
     pendingDms,
     polls,
+    pollVotes,
   };
 }
 

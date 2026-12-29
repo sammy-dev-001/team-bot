@@ -452,6 +452,10 @@ async function runSquadVibeCheck(sock) {
           question,
           options,
           poll_type: 'vibe',
+          creator_jid: sock?.user?.id || '',
+          from_me: true,
+          message_secret: sent._messageSecretBase64 || '',
+          selectable_count: 1,
         });
       }
       console.log(`[Scheduler] 📊 Squad vibe poll sent to ${groupJid}`);

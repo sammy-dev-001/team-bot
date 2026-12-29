@@ -201,13 +201,17 @@ db.exec(`
   );
 
   CREATE TABLE IF NOT EXISTS poll_events (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    group_jid    TEXT NOT NULL,
-    poll_msg_id  TEXT UNIQUE NOT NULL,
-    question     TEXT NOT NULL,
-    options_json TEXT DEFAULT '[]',
-    poll_type    TEXT DEFAULT 'general',
-    created_at   TEXT DEFAULT (datetime('now'))
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid        TEXT NOT NULL,
+    poll_msg_id      TEXT UNIQUE NOT NULL,
+    question         TEXT NOT NULL,
+    options_json     TEXT DEFAULT '[]',
+    poll_type        TEXT DEFAULT 'general',
+    creator_jid      TEXT DEFAULT '',
+    from_me          INTEGER DEFAULT 0,
+    message_secret   TEXT DEFAULT '',
+    selectable_count INTEGER DEFAULT 1,
+    created_at       TEXT DEFAULT (datetime('now'))
   );
 
   CREATE TABLE IF NOT EXISTS poll_votes (
@@ -266,6 +270,10 @@ const tableMigrations = [
   `ALTER TABLE team_members ADD COLUMN email TEXT DEFAULT '';`,
   `ALTER TABLE team_members ADD COLUMN extra_info TEXT DEFAULT '';`,
   `ALTER TABLE messages ADD COLUMN msg_id TEXT DEFAULT '';`,
+  `ALTER TABLE poll_events ADD COLUMN creator_jid TEXT DEFAULT '';`,
+  `ALTER TABLE poll_events ADD COLUMN from_me INTEGER DEFAULT 0;`,
+  `ALTER TABLE poll_events ADD COLUMN message_secret TEXT DEFAULT '';`,
+  `ALTER TABLE poll_events ADD COLUMN selectable_count INTEGER DEFAULT 1;`,
   `CREATE INDEX IF NOT EXISTS idx_messages_msg_id ON messages(msg_id);`,
   `CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks(group_jid, status);`,
   `CREATE INDEX IF NOT EXISTS idx_deadlines_group ON deadlines(group_jid, due_date);`,
@@ -1556,19 +1564,52 @@ export function deleteResource(id) {
 // ─── Poll Vote & Reaction Tracking ────────────────────────────────────────────
 
 /**
- * Record a newly created poll so incoming votes can be matched back to it.
+ * Record a newly created poll (either created by D or received in chat)
+ * along with its encryption secret so D can vote in it later.
  */
-export function recordPollCreated({ group_jid, poll_msg_id, question, options = [], poll_type = 'general' }) {
+export function recordPollCreated({
+  group_jid,
+  poll_msg_id,
+  question,
+  options = [],
+  poll_type = 'general',
+  creator_jid = '',
+  from_me = false,
+  message_secret = '',
+  selectable_count = 1,
+}) {
   if (!poll_msg_id || !group_jid) return null;
   const now = getNow();
+  const secretBase64 = Buffer.isBuffer(message_secret) || message_secret instanceof Uint8Array
+    ? Buffer.from(message_secret).toString('base64')
+    : String(message_secret || '');
+
   db.prepare(`
-    INSERT INTO poll_events (group_jid, poll_msg_id, question, options_json, poll_type, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO poll_events (
+      group_jid, poll_msg_id, question, options_json, poll_type,
+      creator_jid, from_me, message_secret, selectable_count, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(poll_msg_id) DO UPDATE SET
-      question = excluded.question,
-      options_json = excluded.options_json,
-      poll_type = excluded.poll_type
-  `).run(group_jid, poll_msg_id, question, JSON.stringify(options), poll_type, now);
+      question = COALESCE(NULLIF(excluded.question, ''), poll_events.question),
+      options_json = CASE WHEN excluded.options_json != '[]' THEN excluded.options_json ELSE poll_events.options_json END,
+      poll_type = COALESCE(NULLIF(excluded.poll_type, ''), poll_events.poll_type),
+      creator_jid = COALESCE(NULLIF(excluded.creator_jid, ''), poll_events.creator_jid),
+      from_me = COALESCE(excluded.from_me, poll_events.from_me),
+      message_secret = COALESCE(NULLIF(excluded.message_secret, ''), poll_events.message_secret),
+      selectable_count = COALESCE(excluded.selectable_count, poll_events.selectable_count)
+  `).run(
+    group_jid,
+    poll_msg_id,
+    question || '',
+    JSON.stringify(options),
+    poll_type,
+    creator_jid || '',
+    from_me ? 1 : 0,
+    secretBase64,
+    selectable_count || 1,
+    now
+  );
   return db.prepare('SELECT * FROM poll_events WHERE poll_msg_id = ?').get(poll_msg_id);
 }
 
@@ -1576,6 +1617,17 @@ export function recordPollCreated({ group_jid, poll_msg_id, question, options = 
 export function getPollByMsgId(poll_msg_id) {
   if (!poll_msg_id) return null;
   return db.prepare('SELECT * FROM poll_events WHERE poll_msg_id = ?').get(poll_msg_id);
+}
+
+/** Get the most recent tracked poll in a group chat. */
+export function getLatestPoll(group_jid) {
+  if (!group_jid) return null;
+  return db.prepare(`
+    SELECT * FROM poll_events
+    WHERE group_jid = ?
+    ORDER BY id DESC
+    LIMIT 1
+  `).get(group_jid);
 }
 
 /**

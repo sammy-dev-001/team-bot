@@ -55,7 +55,7 @@ import {
   recordReaction,
 } from './db.js';
 import { askAI, generateStandupBrief, transcribeAudioWithGroq, generateRecapDigest } from './ai.js';
-import { sendSafeMessage, sendPollMessage } from './whatsapp.js';
+import { sendSafeMessage, sendPollMessage, voteInPoll } from './whatsapp.js';
 
 // ─── Organic chime-in cooldown state ─────────────────────────────────────────
 
@@ -228,6 +228,7 @@ export function extractQuotedMessage(msg, botIds = null) {
   let text = '';
   let mediaType = null;
 
+  let isPoll = false;
   if (q.conversation) {
     text = q.conversation;
   } else if (q.extendedTextMessage?.text) {
@@ -249,6 +250,7 @@ export function extractQuotedMessage(msg, botIds = null) {
     mediaType = 'sticker';
     text = '[Sticker]';
   } else if (q.pollCreationMessage || q.pollCreationMessageV2 || q.pollCreationMessageV3) {
+    isPoll = true;
     const poll = q.pollCreationMessage || q.pollCreationMessageV2 || q.pollCreationMessageV3;
     const opts = (poll.options || []).map((o) => o.optionName).join(', ');
     text = `[Poll: "${poll.name || 'Untitled'}" — Options: ${opts}]`;
@@ -296,6 +298,7 @@ export function extractQuotedMessage(msg, botIds = null) {
     stanzaId,
     text: text.trim(),
     mediaType,
+    isPoll,
     senderName: senderName || 'a teammate',
     rawQuoted: q,
   };
@@ -737,6 +740,48 @@ export async function handleMessage(sock, msg) {
 
   // Ignore protocol updates and key distribution notifications
   if (m.protocolMessage || m.senderKeyDistributionMessage) {
+    return;
+  }
+
+  // Capture incoming polls along with their messageSecret so D can cast native votes later
+  const unwrappedForPoll = getUnwrappedMessage(msg);
+  const incomingPoll =
+    unwrappedForPoll?.pollCreationMessage ||
+    unwrappedForPoll?.pollCreationMessageV2 ||
+    unwrappedForPoll?.pollCreationMessageV3;
+
+  if (incomingPoll && msg.key?.id) {
+    try {
+      const pollCreator = msg.key.participant || msg.key.remoteJid || '';
+      const pollSecret =
+        m.messageContextInfo?.messageSecret ||
+        unwrappedForPoll?.messageContextInfo?.messageSecret ||
+        '';
+      const pollOptions = (incomingPoll.options || []).map((o) => o.optionName).filter(Boolean);
+      recordPollCreated({
+        group_jid: remoteJid || '',
+        poll_msg_id: msg.key.id,
+        question: incomingPoll.name || 'Poll',
+        options: pollOptions,
+        poll_type: 'general',
+        creator_jid: pollCreator,
+        from_me: !!msg.key.fromMe,
+        message_secret: pollSecret,
+        selectable_count: incomingPoll.selectableOptionsCount || 1,
+      });
+      console.log(`[Handler] 📊 Captured incoming poll "${incomingPoll.name}" (${msg.key.id}) — secret saved: ${!!pollSecret}`);
+    } catch (pollCapErr) {
+      console.warn('[Handler] Failed to capture incoming poll:', pollCapErr.message);
+    }
+    // Log the poll into message history and stop (no unsolicited reply to a bare poll)
+    logMessage({
+      group_jid: remoteJid,
+      sender_name: msg.pushName || (msg.key.participant || remoteJid || '').split('@')[0],
+      sender_jid: msg.key.participant || remoteJid || '',
+      content: `[Poll: "${incomingPoll.name || 'Untitled'}"]`,
+      has_media: false,
+      msg_id: msg.key.id,
+    });
     return;
   }
 
@@ -1527,7 +1572,17 @@ export async function handleMessage(sock, msg) {
       const options = matches.slice(1).map((m) => (m[1] || m[2]).trim()).filter(Boolean);
       const sent = await sendPollMessage(sock, remoteJid, question, options);
       if (sent?.key?.id) {
-        recordPollCreated({ group_jid: remoteJid, poll_msg_id: sent.key.id, question, options, poll_type: 'general' });
+        recordPollCreated({
+          group_jid: remoteJid,
+          poll_msg_id: sent.key.id,
+          question,
+          options,
+          poll_type: 'general',
+          creator_jid: sock?.user?.id ? jidNormalizedUser(sock.user.id) : '',
+          from_me: true,
+          message_secret: sent._messageSecretBase64 || '',
+          selectable_count: 1,
+        });
       }
     } else {
       await sendSafeMessage(
@@ -1557,6 +1612,10 @@ export async function handleMessage(sock, msg) {
         question: vibeQuestion,
         options: vibeOptions,
         poll_type: 'vibe',
+        creator_jid: sock?.user?.id ? jidNormalizedUser(sock.user.id) : '',
+        from_me: true,
+        message_secret: sent._messageSecretBase64 || '',
+        selectable_count: 1,
       });
     }
     return;
@@ -1885,9 +1944,34 @@ export async function handleMessage(sock, msg) {
   if (quotedInfo && (quotedInfo.text || quotedInfo.mediaType)) {
     const quotedSender = quotedInfo.senderName || 'a teammate';
     const quotedBody = quotedInfo.text || `[${quotedInfo.mediaType}]`;
+    let pollMetaLine = '';
+    if (quotedInfo.isPoll && quotedInfo.stanzaId) {
+      let tracked = getPollByMsgId(quotedInfo.stanzaId);
+      // Fallback: if the quoted payload itself carried a messageSecret, persist it now
+      const quotedSecret = quotedInfo.rawQuoted?.messageContextInfo?.messageSecret;
+      if ((!tracked || !tracked.message_secret) && quotedSecret) {
+        const qp =
+          quotedInfo.rawQuoted?.pollCreationMessage ||
+          quotedInfo.rawQuoted?.pollCreationMessageV2 ||
+          quotedInfo.rawQuoted?.pollCreationMessageV3;
+        tracked = recordPollCreated({
+          group_jid: remoteJid || '',
+          poll_msg_id: quotedInfo.stanzaId,
+          question: qp?.name || 'Poll',
+          options: (qp?.options || []).map((o) => o.optionName).filter(Boolean),
+          poll_type: 'general',
+          creator_jid: quotedInfo.participantJid || '',
+          from_me: botIds.has(quotedInfo.participantJid) || botIds.has(jidNormalizedUser(quotedInfo.participantJid || '')),
+          message_secret: quotedSecret,
+          selectable_count: qp?.selectableOptionsCount || 1,
+        });
+      }
+      const canVoteNatively = !!(tracked && tracked.message_secret);
+      pollMetaLine = `\n[Poll ID: ${quotedInfo.stanzaId} | Native Voting Available: ${canVoteNatively ? 'YES — call vote_in_poll if asked to vote' : 'NO — poll predates native voting, share your pick in chat'}]`;
+    }
     quotedContextBlock =
       `\n═════ REPLIED-TO PREVIOUS MESSAGE (from ${quotedSender}) ═════\n` +
-      `"${quotedBody}"\n` +
+      `"${quotedBody}"${pollMetaLine}\n` +
       `═════════════════════════════════════════════════════════════\n`;
   }
 
@@ -2020,6 +2104,7 @@ Decision Rules:
   let aiText = typeof aiResult === 'string' ? aiResult : (aiResult?.text || '');
   const pendingDms = aiResult?.pendingDms || [];
   const polls = aiResult?.polls || [];
+  const pollVotes = aiResult?.pollVotes || [];
 
   // ── 9. Respect SKIP signal from organic mode ──────────────────────────────
 
@@ -2050,10 +2135,42 @@ Decision Rules:
   for (const p of polls) {
     if (p.name && p.values) {
       try {
-        await sendPollMessage(sock, p.jid || remoteJid, p.name, p.values, p.selectableCount || 1);
+        const sent = await sendPollMessage(sock, p.jid || remoteJid, p.name, p.values, p.selectableCount || 1);
+        if (sent?.key?.id) {
+          recordPollCreated({
+            group_jid: p.jid || remoteJid,
+            poll_msg_id: sent.key.id,
+            question: p.name,
+            options: p.values,
+            poll_type: 'general',
+            creator_jid: botNormalizedJid || '',
+            from_me: true,
+            message_secret: sent._messageSecretBase64 || '',
+            selectable_count: p.selectableCount || 1,
+          });
+        }
       } catch (pollErr) {
         console.error('[Handler] Failed to dispatch native poll:', pollErr.message);
       }
+    }
+  }
+
+  // ── 11b. Dispatch any queued native poll votes ───────────────────────────
+
+  for (const v of pollVotes) {
+    try {
+      const res = await voteInPoll(sock, v);
+      if (res.success && botNormalizedJid) {
+        recordPollVote({
+          group_jid: v.groupJid,
+          poll_msg_id: v.pollMsgId,
+          voter_jid: botNormalizedJid,
+          voter_name: process.env.BOT_NAME || 'D',
+          selected_options: v.selectedOptions,
+        });
+      }
+    } catch (voteErr) {
+      console.error('[Handler] Failed to cast poll vote:', voteErr.message);
     }
   }
 
