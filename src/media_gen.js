@@ -435,6 +435,7 @@ export async function generateImageBuffer(prompt) {
             response_modalities: ['image', 'text'],
             store: false,
           }),
+          signal: AbortSignal.timeout(25000),
         });
 
         if (res.ok) {
@@ -482,25 +483,37 @@ export async function generateImageBuffer(prompt) {
 
   // 2. Zero-key free fallback via Pollinations so Groq-only / free setups still generate images reliably
   const seed = Math.floor(Math.random() * 1_000_000);
-  const fallbackUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=1024&height=1024&nologo=true&seed=${seed}`;
-  const res = await fetch(fallbackUrl, {
-    headers: { 'User-Agent': 'D-Squad-Assistant/2.0' },
-  });
+  const encoded = encodeURIComponent(cleanPrompt.slice(0, 400));
+  const fallbackUrls = [
+    `https://image.pollinations.ai/prompt/${encoded}?width=1024&height=1024&nologo=true&seed=${seed}`,
+    `https://gen.pollinations.ai/image/${encoded}?width=1024&height=1024&nologo=true&seed=${seed}`,
+  ];
 
-  if (!res.ok) {
-    throw new Error(`Image generation failed (HTTP ${res.status}). Check GEMINI_API_KEY or try again shortly.`);
+  let lastStatus = 'timeout';
+  for (const fallbackUrl of fallbackUrls) {
+    try {
+      const res = await fetch(fallbackUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; D-Squad-Assistant/2.0)' },
+        signal: AbortSignal.timeout(35000),
+      });
+      if (!res.ok) {
+        lastStatus = `HTTP ${res.status}`;
+        continue;
+      }
+      const arrBuf = await res.arrayBuffer();
+      const buffer = Buffer.from(arrBuf);
+      if (buffer.length > 200) {
+        console.log(`[MediaGen] 🎨 Generated image via fallback provider (${buffer.length} bytes)`);
+        return {
+          buffer,
+          mimeType: res.headers.get('content-type') || 'image/jpeg',
+          provider: 'pollinations',
+        };
+      }
+    } catch (fbErr) {
+      lastStatus = fbErr.message;
+    }
   }
 
-  const arrBuf = await res.arrayBuffer();
-  const buffer = Buffer.from(arrBuf);
-  if (buffer.length < 100) {
-    throw new Error('Generated image payload was empty.');
-  }
-
-  console.log(`[MediaGen] 🎨 Generated image via fallback provider (${buffer.length} bytes)`);
-  return {
-    buffer,
-    mimeType: res.headers.get('content-type') || 'image/jpeg',
-    provider: 'pollinations',
-  };
+  throw new Error(`Image generation unavailable (${lastStatus}). Check GEMINI_API_KEY or retry in a moment.`);
 }

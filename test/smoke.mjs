@@ -38,6 +38,7 @@ import db, {
 import { verifyHmacSignature } from '../src/server.js';
 import { encryptPollVote } from '../src/whatsapp.js';
 import { buildPdfBuffer } from '../src/media_gen.js';
+import { synthesizePostToolFallback } from '../src/ai.js';
 import {
   parseMemberIntro,
   extractQuotedMessage,
@@ -291,4 +292,20 @@ test('Call scheduling parser and DB lifecycle create, list, and cancel calls cle
   const cancelled = cancelScheduledCall(created.id, GROUP_A);
   assert.equal(cancelled.status, 'cancelled');
   assert.ok(!listScheduledCalls(GROUP_A).some((c) => c.id === created.id));
+});
+
+test('Post-tool fallback preserves queued images/PDFs/calls instead of emitting glitch message', () => {
+  const imgFallback = synthesizePostToolFallback({
+    finalText: '',
+    executedTools: [{ name: 'generate_image', args: { prompt: 'logo' }, result: { success: true } }],
+    generatedImages: [{ prompt: 'logo', caption: 'Squad logo' }],
+  });
+  assert.equal(imgFallback, '', 'Self-captioned image should not emit glitch text');
+
+  const callFallback = synthesizePostToolFallback({
+    finalText: '',
+    executedTools: [{ name: 'schedule_call', args: {}, result: { success: true } }],
+    scheduledCalls: [{ title: 'Team Sync', callType: 'voice', scheduledTime: '2026-12-30 11:30:00' }],
+  });
+  assert.ok(callFallback.includes('Team Sync') && !callFallback.includes('glitched'));
 });

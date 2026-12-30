@@ -2462,8 +2462,14 @@ Decision Rules:
   if (aiText.trim()) {
     await sendSafeMessage(sock, remoteJid, aiText, msg);
 
-    // Save model's reply into multi-turn conversation memory
-    saveConversationTurn(remoteJid, botJid || 'D', 'model', aiText.trim());
+    // Save model's reply into multi-turn conversation memory (avoid saving transient error strings)
+    if (!aiText.includes('my brain glitched')) {
+      try {
+        saveConversationTurn(remoteJid, botNormalizedJid || 'D', 'model', aiText.trim());
+      } catch (memErr) {
+        console.warn('[Handler] Conversation memory save notice:', memErr.message);
+      }
+    }
 
     if (!directTrigger) {
       resetChimeIn();
