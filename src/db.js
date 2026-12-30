@@ -235,6 +235,23 @@ db.exec(`
     created_at    TEXT DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS scheduled_calls (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_jid        TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    call_type        TEXT DEFAULT 'voice' CHECK(call_type IN ('voice','video')),
+    scheduled_time   TEXT NOT NULL,
+    scheduled_ts_ms  INTEGER DEFAULT 0,
+    description      TEXT DEFAULT '',
+    meeting_link     TEXT DEFAULT '',
+    created_by_jid   TEXT DEFAULT '',
+    created_by_name  TEXT DEFAULT '',
+    status           TEXT DEFAULT 'scheduled' CHECK(status IN ('scheduled','completed','cancelled')),
+    notified_15m     INTEGER DEFAULT 0,
+    notified_start   INTEGER DEFAULT 0,
+    created_at       TEXT DEFAULT (datetime('now'))
+  );
+
   -- Performance Indexes
   CREATE INDEX IF NOT EXISTS idx_messages_group_time ON messages(group_jid, timestamp);
   CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
@@ -250,6 +267,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_poll_events_group ON poll_events(group_jid, created_at);
   CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes(poll_msg_id);
   CREATE INDEX IF NOT EXISTS idx_reactions_target ON reactions_log(target_msg_id);
+  CREATE INDEX IF NOT EXISTS idx_scheduled_calls_time ON scheduled_calls(status, scheduled_time);
 `);
 
 // Safe migrations for tasks, deadlines, notes, snippets, audit_log, daily_summaries, authorized_chats, team_members, messages
@@ -1691,6 +1709,127 @@ export function recordReaction({ group_jid, target_msg_id, sender_jid, sender_na
     VALUES (?, ?, ?, ?, ?, ?)
   `).run(group_jid, target_msg_id, sender_jid || '', sender_name || '', emoji || '', now);
   return db.prepare('SELECT * FROM reactions_log WHERE id = ?').get(info.lastInsertRowid);
+}
+
+// ─── Scheduled Calls ──────────────────────────────────────────────────────────
+
+/**
+ * Create a scheduled voice or video call.
+ */
+export function createScheduledCall({
+  group_jid,
+  title,
+  call_type = 'voice',
+  scheduled_time,
+  scheduled_ts_ms = 0,
+  description = '',
+  meeting_link = '',
+  created_by_jid = '',
+  created_by_name = '',
+}) {
+  const now = getNow();
+  const cleanType = String(call_type).toLowerCase() === 'video' ? 'video' : 'voice';
+  const tsMs = Number(scheduled_ts_ms) || new Date(scheduled_time).getTime() || Date.now() + 30 * 60 * 1000;
+
+  const info = db.prepare(`
+    INSERT INTO scheduled_calls (
+      group_jid, title, call_type, scheduled_time, scheduled_ts_ms,
+      description, meeting_link, created_by_jid, created_by_name, status, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?)
+  `).run(
+    group_jid || '',
+    title || 'Squad Call',
+    cleanType,
+    scheduled_time,
+    tsMs,
+    description || '',
+    meeting_link || '',
+    created_by_jid || '',
+    created_by_name || '',
+    now
+  );
+
+  logAudit({
+    action: 'SCHEDULE_CALL',
+    entity_type: 'call',
+    entity_id: String(info.lastInsertRowid),
+    details: `${title} [${cleanType}] @ ${scheduled_time}`,
+    performed_by: created_by_name || created_by_jid,
+    group_jid: group_jid || '',
+  });
+
+  return db.prepare('SELECT * FROM scheduled_calls WHERE id = ?').get(info.lastInsertRowid);
+}
+
+/**
+ * List scheduled calls for a chat (or all chats if group_jid is omitted).
+ */
+export function listScheduledCalls(group_jid = '', { upcomingOnly = true } = {}) {
+  const params = [];
+  let sql = `SELECT * FROM scheduled_calls WHERE status = 'scheduled'`;
+  if (group_jid) {
+    sql += ' AND group_jid = ?';
+    params.push(group_jid);
+  }
+  if (upcomingOnly) {
+    sql += ' AND datetime(scheduled_time) >= datetime(?)';
+    params.push(getRelativeTime(-1)); // keep calls from the last hour visible briefly
+  }
+  sql += ' ORDER BY datetime(scheduled_time) ASC';
+  return db.prepare(sql).all(...params);
+}
+
+/**
+ * Cancel a scheduled call by ID.
+ */
+export function cancelScheduledCall(id, group_jid = '') {
+  const existing = db.prepare('SELECT * FROM scheduled_calls WHERE id = ?').get(id);
+  if (!existing) return null;
+  if (group_jid && group_jid.endsWith('@g.us') && existing.group_jid && existing.group_jid !== group_jid) {
+    return null;
+  }
+  db.prepare(`UPDATE scheduled_calls SET status = 'cancelled' WHERE id = ?`).run(id);
+  return db.prepare('SELECT * FROM scheduled_calls WHERE id = ?').get(id);
+}
+
+/**
+ * Get scheduled calls starting within the next 15 minutes that haven't sent a 15m heads-up.
+ */
+export function getCallsDueFor15MinAlert() {
+  const now = getNow();
+  const in15m = getRelativeTime(0.25); // 15 minutes = 0.25 hours
+  return db.prepare(`
+    SELECT * FROM scheduled_calls
+    WHERE status = 'scheduled'
+      AND notified_15m = 0
+      AND notified_start = 0
+      AND datetime(scheduled_time) > datetime(?)
+      AND datetime(scheduled_time) <= datetime(?)
+    ORDER BY datetime(scheduled_time) ASC
+  `).all(now, in15m);
+}
+
+export function markCall15MinNotified(id) {
+  db.prepare('UPDATE scheduled_calls SET notified_15m = 1 WHERE id = ?').run(id);
+}
+
+/**
+ * Get scheduled calls whose start time has arrived and haven't fired a start alert yet.
+ */
+export function getCallsDueToStartNow() {
+  const now = getNow();
+  return db.prepare(`
+    SELECT * FROM scheduled_calls
+    WHERE status = 'scheduled'
+      AND notified_start = 0
+      AND datetime(scheduled_time) <= datetime(?)
+    ORDER BY datetime(scheduled_time) ASC
+  `).all(now);
+}
+
+export function markCallStarted(id) {
+  db.prepare(`UPDATE scheduled_calls SET notified_start = 1, status = 'completed' WHERE id = ?`).run(id);
 }
 
 export default db;

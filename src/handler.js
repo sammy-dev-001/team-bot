@@ -18,6 +18,7 @@ import {
   authorizeChat,
   logMessage,
   getOpenTasks,
+  listTasks,
   listDeadlines,
   searchProjectNotes,
   getAllMembers,
@@ -53,9 +54,20 @@ import {
   getPollByMsgId,
   recordPollVote,
   recordReaction,
+  createScheduledCall,
+  listScheduledCalls,
+  cancelScheduledCall,
 } from './db.js';
 import { askAI, generateStandupBrief, transcribeAudioWithGroq, generateRecapDigest } from './ai.js';
-import { sendSafeMessage, sendPollMessage, voteInPoll } from './whatsapp.js';
+import {
+  sendSafeMessage,
+  sendPollMessage,
+  voteInPoll,
+  sendImageMessage,
+  sendDocumentMessage,
+  sendScheduledCallMessage,
+} from './whatsapp.js';
+import { buildPdfBuffer, generateImageBuffer } from './media_gen.js';
 
 // ─── Organic chime-in cooldown state ─────────────────────────────────────────
 
@@ -622,6 +634,99 @@ export function parseMemberIntro(text) {
   return null;
 }
 
+// ─── Natural Call Schedule Parser ────────────────────────────────────────────
+
+/**
+ * Parses natural call scheduling arguments like:
+ *  - "in 30 mins Sprint Sync"
+ *  - "in 2 hours Backend Review"
+ *  - "tomorrow 10:30am Architecture Call"
+ *  - "4:30pm Demo Prep"
+ *  - "2026-12-30 16:00 Release Sync"
+ * Returns `{ scheduledTime, timestampMs, title, meetingLink }` or `null`.
+ */
+export function parseCallScheduleInput(rawInput = '') {
+  let raw = String(rawInput || '').trim();
+  if (!raw) return null;
+
+  // Extract optional meeting link (Google Meet, Zoom, Teams, etc.)
+  let meetingLink = '';
+  const urlMatch = raw.match(/https?:\/\/\S+/i);
+  if (urlMatch) {
+    meetingLink = urlMatch[0];
+    raw = raw.replace(urlMatch[0], '').trim();
+  }
+
+  const formatLocal = (dateObj) => {
+    const pad = (n) => String(n).padStart(2, '0');
+    return (
+      `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())} ` +
+      `${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}:${pad(dateObj.getSeconds())}`
+    );
+  };
+
+  // 1. "in X mins/hours/days [to/for] <Title>"
+  const relMatch = raw.match(
+    /^(?:in\s+)?(\d+)\s*(minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d)\b(?:\s+(?:for|to|-|:))?\s*(.*)$/i
+  );
+  if (relMatch) {
+    const num = parseInt(relMatch[1], 10);
+    const unit = relMatch[2].toLowerCase();
+    const title = (relMatch[3] || '').trim() || 'Squad Sync';
+    let ms = 0;
+    if (unit.startsWith('m')) ms = num * 60 * 1000;
+    else if (unit.startsWith('h')) ms = num * 3600 * 1000;
+    else if (unit.startsWith('d')) ms = num * 86400 * 1000;
+    const target = new Date(Date.now() + ms);
+    return {
+      scheduledTime: formatLocal(target),
+      timestampMs: target.getTime(),
+      title,
+      meetingLink,
+    };
+  }
+
+  // 2. "YYYY-MM-DD HH:MM <Title>"
+  const isoMatch = raw.match(/^(\d{4}-\d{2}-\d{2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(.*)$/);
+  if (isoMatch) {
+    const [, ymd, hh, mm, ss, rest] = isoMatch;
+    const target = new Date(`${ymd}T${hh.padStart(2, '0')}:${mm}:${ss || '00'}`);
+    if (!Number.isNaN(target.getTime())) {
+      return {
+        scheduledTime: formatLocal(target),
+        timestampMs: target.getTime(),
+        title: (rest || '').replace(/^[-:]\s*/, '').trim() || 'Squad Sync',
+        meetingLink,
+      };
+    }
+  }
+
+  // 3. "[today|tomorrow] HH(:MM)?(am|pm) <Title>"
+  const clockMatch = raw.match(/^(?:(today|tomorrow)\s+)?(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*(.*)$/i);
+  if (clockMatch) {
+    const [, dayWord, hhRaw, mmRaw, ampm, rest] = clockMatch;
+    let hours = parseInt(hhRaw, 10);
+    const mins = mmRaw ? parseInt(mmRaw, 10) : 0;
+    if (ampm.toLowerCase() === 'pm' && hours < 12) hours += 12;
+    if (ampm.toLowerCase() === 'am' && hours === 12) hours = 0;
+
+    const target = new Date();
+    target.setHours(hours, mins, 0, 0);
+    if (dayWord?.toLowerCase() === 'tomorrow' || (!dayWord && target.getTime() <= Date.now())) {
+      target.setDate(target.getDate() + 1);
+    }
+
+    return {
+      scheduledTime: formatLocal(target),
+      timestampMs: target.getTime(),
+      title: (rest || '').replace(/^(?:for|to|-|:)\s*/i, '').trim() || 'Squad Sync',
+      meetingLink,
+    };
+  }
+
+  return null;
+}
+
 // ─── Unified "What's New" Changelog Builder (Single Source of Truth) ─────────
 
 /**
@@ -636,25 +741,20 @@ export function buildWhatsNewMessage(botDisplayName = 'D', { isReactivation = fa
     : `🚀 *What's New in ${botDisplayName} 2.0* 🇳🇬✨\n━━━━━━━━━━━━━━━━━━━━━━━━━━\nHere are all the latest upgrades running in my system:\n\n`;
 
   const body =
-    `👁️ *Quoted Message Vision:*\n` +
-    `• Swipe-reply to ANY previous message, bug report, or idea and tag @${botDisplayName} — I read the quoted message directly and answer with full context!\n\n` +
-    `🎥 *Video Analysis:*\n` +
-    `• Send or quote short demo videos, screen recordings, or UI walkthroughs (under 10 MB) — I watch and give feedback.\n\n` +
-    `🌅 *Personal Daily Game Plan (/myday) & Profile (/profile):*\n` +
-    `• */myday* — Prioritized daily focus of your overdue, in-flight & upcoming tasks.\n` +
-    `• */profile* — View everything I remember about you (name, email, role, stack, notes).\n\n` +
-    `🔍 *Teammate Skill Matchmaker (/whois):*\n` +
-    `• */whois [skill]* or ask "@${botDisplayName} who knows Docker?" to find the right teammate fast.\n\n` +
-    `🎙️ *Voice Note Meeting Recaps:*\n` +
-    `• Drop a voice note and ask "@${botDisplayName} recap this" for decisions, action items & deadlines.\n\n` +
-    `⚡ *Weekly Squad Vibe Check (/vibe):*\n` +
-    `• Interactive mid-week energy poll (auto-runs Thursdays 2:30 PM) — feeds into Friday's retro.\n\n` +
-    `🧠 *Multi-Group Isolation & Cleaner Tagging:*\n` +
-    `• Tasks, notes, deadlines & snippets are now cleanly isolated per group, with LID-safe tagging (no random phone numbers).\n\n` +
+    `🎨 *AI Image Generation (/imagine):*\n` +
+    `• Type */imagine [prompt]* or ask "@${botDisplayName} generate an image of..." — I generate and send images right in chat!\n\n` +
+    `📄 *Instant PDF Document Creation (/pdf):*\n` +
+    `• */pdf tasks* exports our sprint board to PDF, or swipe-reply */pdf* to any notes/PRD (or ask me naturally) to receive a clean downloadable \`.pdf\`!\n\n` +
+    `📞 *Squad Call Scheduling (/call & /videocall):*\n` +
+    `• */call in 30 mins Sprint Sync* or ask "@${botDisplayName} schedule a video call for 4pm" — drops a native WhatsApp Scheduled Call card + 15-min & start-time alerts!\n\n` +
+    `🗳️ *Native Poll Voting & Quote Vision:*\n` +
+    `• Swipe-reply to any poll with "@${botDisplayName} vote" and I tap an option natively! Reply to any message and tag me to read quoted context.\n\n` +
+    `🎥 *Video Analysis & Voice Note Meeting Recaps:*\n` +
+    `• Send short demo videos (<10 MB) for feedback, or drop a voice note with "@${botDisplayName} recap this".\n\n` +
+    `🌅 *Daily Focus (/myday), Profile (/profile) & Skill Matchmaker (/whois):*\n` +
+    `• */myday* for your daily game plan · */profile* to check your stored details · */whois [skill]* to find squad experts.\n\n` +
     `🎛️ *Group Modes & Controls:*\n` +
-    `• */mode sprint | normal | quiet* · */pause* · */resume* · */forget project [name]*\n\n` +
-    `🎭 *Naija Slang, Sarcasm & Stickers:*\n` +
-    `• Natural Nigerian banter, sarcasm detection, and sticker reactions without forcing code talk.\n` +
+    `• */mode sprint | normal | quiet* · */pause* · */resume* · */forget project [name]* · */vibe*\n` +
     `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
     `_Type */help* for all shortcuts, or tag @${botDisplayName} anytime!_ 💪🔥`;
 
@@ -1069,6 +1169,13 @@ export async function handleMessage(sock, msg) {
       `• */remind in 30 mins to [action]* — Set a personal reminder\n` +
       `• */poll "Question" "Opt 1" "Opt 2"* — Launch a native WhatsApp poll\n` +
       `• */vibe* — Launch a squad energy & burnout check poll\n\n` +
+      `*🎨 Media, PDFs & Squad Calls:*\n` +
+      `• */imagine [prompt]* — Generate & send an AI image right in chat\n` +
+      `• */pdf tasks* — Export active & completed squad tasks as a PDF report\n` +
+      `• */pdf [Title] | [Content]* — Create a formatted PDF (or reply */pdf* to any message)\n` +
+      `• */call in 30 mins [Topic]* — Schedule a voice call (+ native WhatsApp call card)\n` +
+      `• */videocall tomorrow 4pm [Topic]* — Schedule a video call\n` +
+      `• */calls* — View upcoming scheduled calls (*/cancelcall #ID* to cancel)\n\n` +
       `*🎛️ Group Behaviour Modes (use /mode to check):*\n` +
       `• */mode sprint* — 🚀 *Sprint Mode*: Hyper-active! D joins every question, debate, and bug. Use during hackathons or deadline crunches.\n` +
       `• */mode normal* — ⚖️ *Normal Mode*: Balanced (default). Chimes in selectively on real blockers & questions.\n` +
@@ -1560,6 +1667,236 @@ export async function handleMessage(sock, msg) {
     }).join('\n\n');
 
     await sendSafeMessage(sock, remoteJid, `⏳ *Deadline Radar & Live Countdowns*\n\n${lines}\n\n_Make we push sharp sharp. Time waits for no engineer! 🚀_`, msg);
+    return;
+  }
+
+  // /imagine, /image, /draw — Generate and send an AI image
+  if (isCommandWithArg('imagine') || isCommandWithArg('image') || isCommandWithArg('draw')) {
+    const promptArg = text
+      .replace(/^(?:\/(?:imagine|image|draw)|@bot\s+(?:imagine|image|draw)|\/bot\s+(?:imagine|image|draw)|@[a-zA-Z0-9_]+\s+(?:imagine|image|draw)|(?:imagine|image|draw))\s*/i, '')
+      .trim();
+
+    if (!promptArg) {
+      await sendSafeMessage(
+        sock,
+        remoteJid,
+        `🎨 *How to generate an image:*\n\n` +
+        `• \`/imagine minimalist fintech app logo in emerald green and gold\`\n` +
+        `• \`/imagine futuristic Lagos tech hub at sunset, digital art\`\n\n` +
+        `_Or just tag @${process.env.BOT_NAME || 'D'} and ask me to draw anything!_ ✨`,
+        msg
+      );
+      return;
+    }
+
+    await sendSafeMessage(sock, remoteJid, `🎨 _Cooking up your image sharp sharp..._`, msg);
+    try {
+      const { buffer } = await generateImageBuffer(promptArg);
+      await sendImageMessage(sock, remoteJid, buffer, {
+        caption: `🎨 *${promptArg.slice(0, 140)}*`,
+        quotedMsg: msg,
+      });
+    } catch (imgErr) {
+      await sendSafeMessage(sock, remoteJid, `❌ Could not generate image right now: ${imgErr.message}`, msg);
+    }
+    return;
+  }
+
+  // /pdf — Export tasks report or convert text / quoted message into a downloadable PDF
+  if (isCommandWithArg('pdf')) {
+    const rawArg = text
+      .replace(/^(?:\/pdf|@bot\s+pdf|\/bot\s+pdf|@[a-zA-Z0-9_]+\s+pdf|pdf)\s*/i, '')
+      .trim();
+
+    const quotedForPdf = extractQuotedMessage(msg);
+
+    // 1. /pdf tasks -> Sprint & Tasks Report PDF
+    if (rawArg.toLowerCase() === 'tasks' || rawArg.toLowerCase() === 'report') {
+      const allTasks = listTasks({ group_jid: remoteJid });
+      const open = allTasks.filter((t) => t.status !== 'done');
+      const done = allTasks.filter((t) => t.status === 'done');
+      const deadlines = listDeadlines({ upcomingOnly: true, group_jid: remoteJid });
+
+      const openContent = open.length
+        ? open.map((t) => `- [#${t.id}] ${t.title} | Assignee: ${t.assigned_to_name || 'Unassigned'} | Status: ${t.status}${t.due_date ? ` | Due: ${t.due_date}` : ''}`).join('\n')
+        : 'No open tasks on the board.';
+
+      const doneContent = done.length
+        ? done.slice(0, 25).map((t) => `- [#${t.id}] ${t.title} (by ${t.assigned_to_name || 'Team'})`).join('\n')
+        : 'No completed tasks recorded yet.';
+
+      const deadlineContent = deadlines.length
+        ? deadlines.map((d) => `- [${d.category.toUpperCase()}] ${d.title} — Due: ${d.due_date}${d.description ? ` (${d.description})` : ''}`).join('\n')
+        : 'No upcoming deadlines.';
+
+      const pdfBuf = buildPdfBuffer({
+        title: 'Squad Tasks & Sprint Report',
+        subtitle: `Generated for ${senderName}  |  Open: ${open.length}  |  Completed: ${done.length}`,
+        sections: [
+          { heading: `Open Tasks (${open.length})`, content: openContent },
+          { heading: `Upcoming Deadlines (${deadlines.length})`, content: deadlineContent },
+          { heading: `Recently Completed Tasks (${done.length})`, content: doneContent },
+        ],
+      });
+
+      await sendDocumentMessage(sock, remoteJid, pdfBuf, {
+        fileName: `Squad_Tasks_Report_${new Date().toISOString().slice(0, 10)}.pdf`,
+        caption: `📄 *Squad Tasks & Sprint Report*\n_Open: ${open.length} · Completed: ${done.length} · Deadlines: ${deadlines.length}_`,
+        quotedMsg: msg,
+      });
+      return;
+    }
+
+    // 2. Quoted message -> PDF (e.g. swipe-reply `/pdf Meeting Notes` to any message)
+    if (quotedForPdf?.text && (!rawArg || !rawArg.includes('|'))) {
+      const docTitle = rawArg || `Notes from ${quotedForPdf.senderName || 'Squad'}`;
+      const cleanName = `${docTitle.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'Document'}.pdf`;
+      const pdfBuf = buildPdfBuffer({
+        title: docTitle,
+        subtitle: `Source: ${quotedForPdf.senderName || 'Chat'}  |  Exported by ${senderName}`,
+        rawText: quotedForPdf.text,
+      });
+      await sendDocumentMessage(sock, remoteJid, pdfBuf, {
+        fileName: cleanName,
+        caption: `📄 *${docTitle}*`,
+        quotedMsg: msg,
+      });
+      return;
+    }
+
+    // 3. `/pdf Title | Body` or `/pdf Body`
+    if (rawArg) {
+      let docTitle = 'Squad Document';
+      let docBody = rawArg;
+      if (rawArg.includes('|')) {
+        const idx = rawArg.indexOf('|');
+        docTitle = rawArg.slice(0, idx).trim() || 'Squad Document';
+        docBody = rawArg.slice(idx + 1).trim();
+      } else {
+        const firstLine = rawArg.split('\n')[0].trim();
+        if (rawArg.includes('\n') && firstLine.length <= 60) {
+          docTitle = firstLine;
+          docBody = rawArg.slice(firstLine.length).trim();
+        }
+      }
+
+      const cleanName = `${docTitle.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'Document'}.pdf`;
+      const pdfBuf = buildPdfBuffer({
+        title: docTitle,
+        subtitle: `Created by ${senderName}`,
+        rawText: docBody,
+      });
+
+      await sendDocumentMessage(sock, remoteJid, pdfBuf, {
+        fileName: cleanName,
+        caption: `📄 *${docTitle}*`,
+        quotedMsg: msg,
+      });
+      return;
+    }
+
+    await sendSafeMessage(
+      sock,
+      remoteJid,
+      `📄 *How to create a PDF:*\n\n` +
+      `• */pdf tasks* — Export our active & completed tasks report as a PDF\n` +
+      `• */pdf Project Spec | Here is the overview...* — Create a custom PDF\n` +
+      `• *Swipe-reply* \`/pdf [Title]\` to any message in chat to turn it into a PDF\n\n` +
+      `_Or ask @${process.env.BOT_NAME || 'D'} naturally: "Write a PRD for our auth service and send it as a PDF"!_ 🚀`,
+      msg
+    );
+    return;
+  }
+
+  // /call & /videocall — Schedule a squad voice or video call
+  if (isCommandWithArg('call') || isCommandWithArg('videocall') || isCommandWithArg('schedulecall')) {
+    const isVideoCmd = /^(\/videocall|@bot\s+videocall|\/bot\s+videocall|@[a-zA-Z0-9_]+\s+videocall|videocall)\b/i.test(text.trim());
+    const rawArg = text
+      .replace(/^(?:\/(?:videocall|schedulecall|call)|@bot\s+(?:videocall|schedulecall|call)|\/bot\s+(?:videocall|schedulecall|call)|@[a-zA-Z0-9_]+\s+(?:videocall|schedulecall|call)|(?:videocall|schedulecall|call))\s*/i, '')
+      .trim();
+
+    const parsed = parseCallScheduleInput(rawArg);
+    if (!parsed) {
+      await sendSafeMessage(
+        sock,
+        remoteJid,
+        `📞 *How to schedule a squad call:*\n\n` +
+        `• \`/call in 30 mins Sprint Sync\`\n` +
+        `• \`/videocall tomorrow 4pm Demo Rehearsal\`\n` +
+        `• \`/call 5:30pm Backend Architecture https://meet.google.com/...\`\n` +
+        `• \`/calls\` — View upcoming scheduled calls\n` +
+        `• \`/cancelcall #ID\` — Cancel a scheduled call\n\n` +
+        `_I'll drop a native WhatsApp Call card and alert the squad 15 mins before + right at start time!_ 🚀`,
+        msg
+      );
+      return;
+    }
+
+    const callType = isVideoCmd || /\bvideo\b/i.test(parsed.title) ? 'video' : 'voice';
+    const callRecord = createScheduledCall({
+      group_jid: remoteJid,
+      title: parsed.title,
+      call_type: callType,
+      scheduled_time: parsed.scheduledTime,
+      scheduled_ts_ms: parsed.timestampMs,
+      meeting_link: parsed.meetingLink,
+      created_by_jid: senderJid,
+      created_by_name: senderName,
+    });
+
+    await sendScheduledCallMessage(sock, remoteJid, {
+      title: callRecord.title,
+      scheduledTimestampMs: parsed.timestampMs,
+      callType,
+    });
+
+    const icon = callType === 'video' ? '📹' : '📞';
+    const linkLine = callRecord.meeting_link ? `\n• *Link:* ${callRecord.meeting_link}` : '';
+    await sendSafeMessage(
+      sock,
+      remoteJid,
+      `${icon} *Call Scheduled (#${callRecord.id})* ✅\n\n` +
+      `• *Topic:* ${callRecord.title}\n` +
+      `• *Type:* ${callType === 'video' ? 'Video Call 📹' : 'Voice Call 📞'}\n` +
+      `• *When:* ${callRecord.scheduled_time}${linkLine}\n` +
+      `• *Host:* ${senderName}\n\n` +
+      `_I'll ping everyone 15 minutes before and right when it starts!_ 🔔`,
+      msg
+    );
+    return;
+  }
+
+  // /calls — List upcoming scheduled calls
+  if (isCommand('calls')) {
+    const calls = listScheduledCalls(remoteJid);
+    if (calls.length === 0) {
+      await sendSafeMessage(sock, remoteJid, `📞 *No upcoming calls scheduled.*\n_Use \`/call in 30 mins [Topic]\` to book one!_`, msg);
+      return;
+    }
+    const lines = calls.map((c) => {
+      const icon = c.call_type === 'video' ? '📹' : '📞';
+      const link = c.meeting_link ? `\n  ↳ 🔗 ${c.meeting_link}` : '';
+      return `${icon} *#${c.id} ${c.title}* (${c.call_type})\n  ↳ 🕒 ${c.scheduled_time} · by _${c.created_by_name || 'Squad'}_${link}`;
+    }).join('\n\n');
+    await sendSafeMessage(
+      sock,
+      remoteJid,
+      `📅 *Upcoming Scheduled Calls (${calls.length})*\n\n${lines}\n\n_Use \`/cancelcall #ID\` to cancel a call._`,
+      msg
+    );
+    return;
+  }
+
+  // /cancelcall #ID — Cancel a scheduled call
+  const cancelCallMatch = cmd.match(/^(?:\/cancelcall|@bot cancelcall|\/bot cancelcall|@[a-z0-9_]+ cancelcall|cancelcall)\s+#?(\d+)$/i);
+  if (cancelCallMatch) {
+    const callId = parseInt(cancelCallMatch[1], 10);
+    const cancelled = cancelScheduledCall(callId, remoteJid);
+    if (!cancelled) {
+      await sendSafeMessage(sock, remoteJid, `❌ Scheduled call *#${callId}* not found.`, msg);
+    } else {
+      await sendSafeMessage(sock, remoteJid, `🗑️ *Call #${callId} ("${cancelled.title}") cancelled.*`, msg);
+    }
     return;
   }
 
@@ -2105,6 +2442,9 @@ Decision Rules:
   const pendingDms = aiResult?.pendingDms || [];
   const polls = aiResult?.polls || [];
   const pollVotes = aiResult?.pollVotes || [];
+  const generatedImages = aiResult?.generatedImages || [];
+  const generatedPdfs = aiResult?.generatedPdfs || [];
+  const scheduledCalls = aiResult?.scheduledCalls || [];
 
   // ── 9. Respect SKIP signal from organic mode ──────────────────────────────
 
@@ -2171,6 +2511,62 @@ Decision Rules:
       }
     } catch (voteErr) {
       console.error('[Handler] Failed to cast poll vote:', voteErr.message);
+    }
+  }
+
+  // ── 11c. Dispatch any AI-generated images ────────────────────────────────
+
+  for (const imgReq of generatedImages) {
+    if (imgReq.prompt) {
+      try {
+        const { buffer } = await generateImageBuffer(imgReq.prompt);
+        await sendImageMessage(sock, imgReq.jid || remoteJid, buffer, {
+          caption: imgReq.caption || `🎨 *${imgReq.prompt.slice(0, 120)}*`,
+          quotedMsg: msg,
+        });
+      } catch (imgErr) {
+        console.error('[Handler] Failed to generate/send AI image:', imgErr.message);
+        await sendSafeMessage(
+          sock,
+          imgReq.jid || remoteJid,
+          `⚠️ _Omo, image generator hit a snag (${imgErr.message}). Abeg try again shortly!_`,
+          msg
+        );
+      }
+    }
+  }
+
+  // ── 11d. Dispatch any AI-generated PDF documents ─────────────────────────
+
+  for (const pdfReq of generatedPdfs) {
+    try {
+      const pdfBuf = buildPdfBuffer({
+        title: pdfReq.title,
+        subtitle: pdfReq.subtitle,
+        sections: pdfReq.sections,
+        rawText: pdfReq.rawText,
+      });
+      await sendDocumentMessage(sock, pdfReq.jid || remoteJid, pdfBuf, {
+        fileName: pdfReq.fileName || 'Document.pdf',
+        caption: pdfReq.caption || `📄 *${pdfReq.title}*`,
+        quotedMsg: msg,
+      });
+    } catch (pdfErr) {
+      console.error('[Handler] Failed to build/send PDF:', pdfErr.message);
+    }
+  }
+
+  // ── 11e. Dispatch any AI-scheduled native WhatsApp call cards ────────────
+
+  for (const sc of scheduledCalls) {
+    try {
+      await sendScheduledCallMessage(sock, sc.jid || remoteJid, {
+        title: sc.title,
+        scheduledTimestampMs: sc.scheduledTimestampMs,
+        callType: sc.callType,
+      });
+    } catch (callErr) {
+      console.error('[Handler] Failed to send scheduled call card:', callErr.message);
     }
   }
 

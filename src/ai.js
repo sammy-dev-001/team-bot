@@ -39,6 +39,9 @@ import {
   searchMembersBySkill,
   getPollByMsgId,
   getLatestPoll,
+  createScheduledCall,
+  listScheduledCalls,
+  cancelScheduledCall,
 } from './db.js';
 
 // ─── Client ──────────────────────────────────────────────────────────────────
@@ -382,6 +385,100 @@ const TOOLS = [
           required: ['selected_options'],
         },
       },
+      {
+        name: 'generate_image',
+        description:
+          'Generate an AI image (illustration, UI concept mockup, logo, diagram visual, poster, meme graphic, etc.) and send it directly into the WhatsApp chat. Call this whenever someone asks you to generate, draw, design, create, or send an image/picture.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            prompt: {
+              type: 'STRING',
+              description: 'Detailed visual description of the image to generate (style, subject, colors, composition, lighting).',
+            },
+            caption: {
+              type: 'STRING',
+              description: 'Short, natural WhatsApp caption to send with the generated image.',
+            },
+          },
+          required: ['prompt'],
+        },
+      },
+      {
+        name: 'create_pdf_document',
+        description:
+          'Create a formatted, multi-page A4 PDF document and send it directly as a downloadable .pdf file in WhatsApp. Call this when someone asks you to create/export/generate a PDF (e.g. PRD, meeting minutes, sprint report, technical spec, proposal, documentation, study notes).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            title: { type: 'STRING', description: 'Main document title shown in the PDF header' },
+            subtitle: { type: 'STRING', description: 'Optional subtitle or metadata line under the title' },
+            filename: { type: 'STRING', description: 'Clean filename ending in .pdf, e.g. "Sprint_Plan.pdf" or "Auth_PRD.pdf"' },
+            sections: {
+              type: 'ARRAY',
+              description: 'Ordered sections of the PDF document',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  heading: { type: 'STRING', description: 'Section heading' },
+                  content: { type: 'STRING', description: 'Section body text (supports bullet lines starting with "- " and ``` code blocks)' },
+                },
+              },
+            },
+            raw_text: {
+              type: 'STRING',
+              description: 'Optional full body text if not structured into sections',
+            },
+            caption: {
+              type: 'STRING',
+              description: 'Short WhatsApp caption to accompany the PDF attachment',
+            },
+          },
+          required: ['title'],
+        },
+      },
+      {
+        name: 'schedule_call',
+        description:
+          'Schedule a squad voice or video call. Sends a native WhatsApp Scheduled Call card in chat and sets automatic 15-minute heads-up + start-time reminders. Call this whenever someone asks to schedule, book, or set up a call/meeting/sync.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            title: { type: 'STRING', description: 'Title/topic of the call, e.g. "Backend Architecture Sync" or "Demo Rehearsal"' },
+            scheduled_time: {
+              type: 'STRING',
+              description: 'Exact local date and time in "YYYY-MM-DD HH:MM:SS" format (compute relative to CURRENT CONTEXT Date/Time).',
+            },
+            call_type: {
+              type: 'STRING',
+              enum: ['voice', 'video'],
+              description: 'Whether this is a voice call or video call (default "voice").',
+            },
+            description: { type: 'STRING', description: 'Optional short agenda or notes for the call' },
+            meeting_link: { type: 'STRING', description: 'Optional external Google Meet / Zoom / Huddle URL if provided' },
+          },
+          required: ['title', 'scheduled_time'],
+        },
+      },
+      {
+        name: 'list_scheduled_calls',
+        description: 'List upcoming scheduled voice/video calls for this chat.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {},
+        },
+      },
+      {
+        name: 'cancel_scheduled_call',
+        description: 'Cancel an upcoming scheduled call by its ID.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            call_id: { type: 'NUMBER', description: 'Numeric ID of the scheduled call to cancel' },
+          },
+          required: ['call_id'],
+        },
+      },
     ],
   },
 ];
@@ -665,6 +762,83 @@ function executeTool(name, args, pendingDms = null, meta = {}) {
         voted_options: finalOptions,
       };
     }
+    case 'generate_image': {
+      if (meta.generatedImages) {
+        meta.generatedImages.push({
+          jid: meta.chatJid,
+          prompt: args.prompt,
+          caption: args.caption || '',
+        });
+      }
+      return {
+        success: true,
+        queued: true,
+        prompt: args.prompt,
+        note: 'Image generation queued and will be sent right after your text reply (or with your caption). Keep your text reply brief!',
+      };
+    }
+    case 'create_pdf_document': {
+      const cleanName = (args.filename || `${(args.title || 'Document').replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`)
+        .replace(/(\.pdf)+$/i, '') + '.pdf';
+      if (meta.generatedPdfs) {
+        meta.generatedPdfs.push({
+          jid: meta.chatJid,
+          title: args.title || 'Squad Document',
+          subtitle: args.subtitle || '',
+          fileName: cleanName,
+          sections: Array.isArray(args.sections) ? args.sections : [],
+          rawText: args.raw_text || '',
+          caption: args.caption || `📄 *${args.title || 'Document'}*`,
+        });
+      }
+      return {
+        success: true,
+        queued: true,
+        filename: cleanName,
+        title: args.title,
+      };
+    }
+    case 'schedule_call': {
+      const cleanTime = String(args.scheduled_time || '').replace('T', ' ').trim();
+      const parsedMs = new Date(cleanTime.replace(' ', 'T')).getTime();
+      const tsMs = Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : Date.now() + 30 * 60 * 1000;
+      const callRecord = createScheduledCall({
+        group_jid: meta.chatJid,
+        title: args.title || 'Squad Call',
+        call_type: args.call_type || 'voice',
+        scheduled_time: cleanTime,
+        scheduled_ts_ms: tsMs,
+        description: args.description || '',
+        meeting_link: args.meeting_link || '',
+        created_by_jid: meta.senderJid || '',
+        created_by_name: meta.senderName || '',
+      });
+      if (meta.scheduledCalls) {
+        meta.scheduledCalls.push({
+          jid: meta.chatJid,
+          id: callRecord.id,
+          title: callRecord.title,
+          callType: callRecord.call_type,
+          scheduledTime: callRecord.scheduled_time,
+          scheduledTimestampMs: tsMs,
+        });
+      }
+      return {
+        success: true,
+        call: callRecord,
+        note: 'Native WhatsApp Scheduled Call card queued + 15-minute & start-time squad alerts armed!',
+      };
+    }
+    case 'list_scheduled_calls': {
+      const calls = listScheduledCalls(meta.chatJid);
+      return { success: true, calls, count: calls.length };
+    }
+    case 'cancel_scheduled_call': {
+      const cancelled = cancelScheduledCall(args.call_id, meta.chatJid);
+      return cancelled
+        ? { success: true, cancelled }
+        : { success: false, error: `Scheduled call #${args.call_id} not found.` };
+    }
     default:
       return { success: false, error: `Unknown tool: ${name}` };
   }
@@ -841,6 +1015,11 @@ You have access to the last 30 messages in immediate context, plus the permanent
 ═══ POLL VOTING ═══
 • When someone asks you to vote in a poll (e.g. replying to a poll with "@D vote", "@D pick one", or "@D vote for X"), call vote_in_poll with the poll_msg_id (if shown in the prompt) and your chosen option(s) matching the exact option text. Then drop a brief, natural comment explaining your pick.
 • If vote_in_poll reports that the poll predates native voting (no stored secret), don't panic — simply tell them you can't tap older polls from before the upgrade, and state your pick clearly in chat!
+
+═══ IMAGE GENERATION, PDF DOCUMENTS & CALL SCHEDULING ═══
+• IMAGE GENERATION: You CAN generate and send real images! Whenever someone asks you to generate, draw, design, illustrate, or send an image/logo/mockup/picture, call generate_image with a vivid, detailed visual prompt. Never claim you can't generate images.
+• PDF CREATION: You CAN create and send real downloadable .pdf files! Whenever someone asks for a PDF (PRD, sprint summary, meeting notes, spec, proposal, guide, or converting quoted text to PDF), call create_pdf_document with structured sections (headings, bullet points, code blocks). Never tell them to copy-paste into Word/Docs when you can drop the .pdf right here!
+• CALL SCHEDULING: You CAN schedule squad voice & video calls! Whenever someone asks to schedule, book, or set up a call/sync/meeting, compute the exact local YYYY-MM-DD HH:MM:SS from CURRENT CONTEXT and call schedule_call. It drops a native WhatsApp Scheduled Call card in chat and automatically pings the squad 15 minutes before + right when the call starts.
 
 ═══ STICKER & MEME INTELLIGENCE ═══
 • When a sticker arrives, understand it as a social/emotional signal — a reaction, a mood, a joke, a flex, a vibe.
@@ -1039,7 +1218,18 @@ async function askAIOpenAI({ endpoint, apiKey, model, systemPrompt, userMessage,
   const pendingDms = [];
   const polls = [];
   const pollVotes = [];
-  const toolMeta = { ...meta, chatJid: meta.chatJid, polls, pollVotes };
+  const generatedImages = [];
+  const generatedPdfs = [];
+  const scheduledCalls = [];
+  const toolMeta = {
+    ...meta,
+    chatJid: meta.chatJid,
+    polls,
+    pollVotes,
+    generatedImages,
+    generatedPdfs,
+    scheduledCalls,
+  };
   const MAX_ITERATIONS = 8;
 
   for (let i = 0; i < MAX_ITERATIONS; i++) {
@@ -1098,6 +1288,9 @@ async function askAIOpenAI({ endpoint, apiKey, model, systemPrompt, userMessage,
     pendingDms,
     polls,
     pollVotes,
+    generatedImages,
+    generatedPdfs,
+    scheduledCalls,
   };
 }
 
@@ -1136,7 +1329,18 @@ async function askAIGemini(groupJid, systemPrompt, userMessage, mediaData, meta 
   const pendingDms = [];
   const polls = [];
   const pollVotes = [];
-  const toolMeta = { ...meta, chatJid: groupJid, polls, pollVotes };
+  const generatedImages = [];
+  const generatedPdfs = [];
+  const scheduledCalls = [];
+  const toolMeta = {
+    ...meta,
+    chatJid: groupJid,
+    polls,
+    pollVotes,
+    generatedImages,
+    generatedPdfs,
+    scheduledCalls,
+  };
   const MAX_ITERATIONS = 8;
 
   for (let i = 0; i < MAX_ITERATIONS; i++) {
@@ -1192,6 +1396,9 @@ async function askAIGemini(groupJid, systemPrompt, userMessage, mediaData, meta 
     pendingDms,
     polls,
     pollVotes,
+    generatedImages,
+    generatedPdfs,
+    scheduledCalls,
   };
 }
 

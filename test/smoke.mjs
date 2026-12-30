@@ -31,10 +31,19 @@ import db, {
   recordPollVote,
   getRecentVibeSummary,
   recordReaction,
+  createScheduledCall,
+  listScheduledCalls,
+  cancelScheduledCall,
 } from '../src/db.js';
 import { verifyHmacSignature } from '../src/server.js';
 import { encryptPollVote } from '../src/whatsapp.js';
-import { parseMemberIntro, extractQuotedMessage, buildWhatsNewMessage } from '../src/handler.js';
+import { buildPdfBuffer } from '../src/media_gen.js';
+import {
+  parseMemberIntro,
+  extractQuotedMessage,
+  buildWhatsNewMessage,
+  parseCallScheduleInput,
+} from '../src/handler.js';
 
 const GROUP_A = '__smoke_group_a__@g.us';
 const GROUP_B = '__smoke_group_b__@g.us';
@@ -51,6 +60,7 @@ test.after(() => {
   db.prepare('DELETE FROM poll_votes WHERE poll_msg_id = ?').run(TEST_POLL_ID);
   db.prepare('DELETE FROM poll_events WHERE poll_msg_id = ?').run(TEST_POLL_ID);
   db.prepare('DELETE FROM reactions_log WHERE group_jid = ?').run(GROUP_A);
+  db.prepare('DELETE FROM scheduled_calls WHERE group_jid IN (?, ?)').run(GROUP_A, GROUP_B);
   db.prepare('DELETE FROM team_members WHERE jid = ?').run(TEST_LID);
 });
 
@@ -229,4 +239,56 @@ test('Poll vote encryption round-trips cleanly with Baileys decryptPollVote and 
   const expectedHash = crypto.createHash('sha256').update('PostgreSQL', 'utf8').digest();
   assert.equal(decrypted.selectedOptions.length, 1);
   assert.deepEqual(Buffer.from(decrypted.selectedOptions[0]), expectedHash);
+});
+
+test('Zero-dependency PDF builder generates valid multi-page PDF 1.4 buffers', () => {
+  const longSection = Array.from({ length: 90 }, (_, i) => `- Task item #${i + 1}: Implement payment webhook handler`).join('\n');
+  const pdf = buildPdfBuffer({
+    title: 'Sprint 12 Architecture & PRD',
+    subtitle: 'Prepared by D',
+    sections: [
+      { heading: 'Overview', content: 'Clean zero-dependency PDF generation.\n```js\nconst ok = true;\n```' },
+      { heading: 'Backlog Items', content: longSection },
+    ],
+  });
+
+  assert.ok(Buffer.isBuffer(pdf) && pdf.length > 1500);
+  const str = pdf.toString('latin1');
+  assert.ok(str.startsWith('%PDF-1.4\n'), 'Must start with PDF 1.4 header');
+  assert.ok(str.includes('/Count 2') || str.includes('/Count 3'), 'Must paginate long content across multiple pages');
+  assert.ok(str.includes('Sprint 12 Architecture & PRD'));
+  assert.ok(str.trimEnd().endsWith('%%EOF'), 'Must end with %%EOF trailer');
+});
+
+test('Call scheduling parser and DB lifecycle create, list, and cancel calls cleanly', () => {
+  const rel = parseCallScheduleInput('in 45 mins Backend Sync https://meet.google.com/xyz-abcd');
+  assert.ok(rel);
+  assert.equal(rel.title, 'Backend Sync');
+  assert.equal(rel.meetingLink, 'https://meet.google.com/xyz-abcd');
+  assert.ok(rel.timestampMs > Date.now() + 40 * 60 * 1000);
+
+  const tmr = parseCallScheduleInput('tomorrow 4:30pm Demo Rehearsal');
+  assert.ok(tmr);
+  assert.equal(tmr.title, 'Demo Rehearsal');
+
+  const created = createScheduledCall({
+    group_jid: GROUP_A,
+    title: rel.title,
+    call_type: 'video',
+    scheduled_time: rel.scheduledTime,
+    scheduled_ts_ms: rel.timestampMs,
+    meeting_link: rel.meetingLink,
+    created_by_name: 'Sammy',
+  });
+  assert.equal(created.call_type, 'video');
+  assert.equal(created.status, 'scheduled');
+
+  const listA = listScheduledCalls(GROUP_A);
+  const listB = listScheduledCalls(GROUP_B);
+  assert.ok(listA.some((c) => c.id === created.id));
+  assert.ok(!listB.some((c) => c.id === created.id), 'Scheduled calls must stay isolated per group');
+
+  const cancelled = cancelScheduledCall(created.id, GROUP_A);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.ok(!listScheduledCalls(GROUP_A).some((c) => c.id === created.id));
 });

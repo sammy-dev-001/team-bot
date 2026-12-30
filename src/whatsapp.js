@@ -122,6 +122,145 @@ export async function sendSafeMessage(sockRef, jid, text, quotedMsg = null, ment
 }
 
 /**
+ * Anti-ban safe image sender with caption and @mention support.
+ */
+export async function sendImageMessage(
+  sockRef,
+  jid,
+  imageBuffer,
+  { caption = '', quotedMsg = null, mentions = [] } = {}
+) {
+  if (!sockRef) {
+    console.error('[sendImageMessage] Socket not available yet.');
+    return null;
+  }
+  try {
+    await sockRef.sendPresenceUpdate('composing', jid);
+    await randomDelay(1200, 2400);
+
+    const inlineJids = caption ? extractMentionsFromText(caption) : [];
+    const normalizedExtras = mentions.map((m) => (m.includes('@') ? m : `${m}@s.whatsapp.net`));
+    const allMentions = [...new Set([...inlineJids, ...normalizedExtras])];
+
+    const payload = {
+      image: imageBuffer,
+      ...(caption ? { caption } : {}),
+      ...(allMentions.length ? { mentions: allMentions } : {}),
+    };
+    const sendOptions = quotedMsg ? { quoted: quotedMsg } : {};
+
+    const sent = await sockRef.sendMessage(jid, payload, sendOptions);
+    if (sent?.key?.id) {
+      botSentMessageIds.add(sent.key.id);
+      if (botSentMessageIds.size > 200) {
+        const oldest = botSentMessageIds.values().next().value;
+        botSentMessageIds.delete(oldest);
+      }
+    }
+    await sockRef.sendPresenceUpdate('paused', jid);
+    console.log(`[WhatsApp] 🖼️ Sent image to ${jid} (${imageBuffer.length} bytes)`);
+    return sent;
+  } catch (err) {
+    console.error('[sendImageMessage] Failed to send image:', err.message);
+    return null;
+  }
+}
+
+/**
+ * Anti-ban safe document / PDF sender.
+ */
+export async function sendDocumentMessage(
+  sockRef,
+  jid,
+  docBuffer,
+  { fileName = 'document.pdf', mimeType = 'application/pdf', caption = '', quotedMsg = null, mentions = [] } = {}
+) {
+  if (!sockRef) {
+    console.error('[sendDocumentMessage] Socket not available yet.');
+    return null;
+  }
+  try {
+    await sockRef.sendPresenceUpdate('composing', jid);
+    await randomDelay(1200, 2400);
+
+    const inlineJids = caption ? extractMentionsFromText(caption) : [];
+    const normalizedExtras = mentions.map((m) => (m.includes('@') ? m : `${m}@s.whatsapp.net`));
+    const allMentions = [...new Set([...inlineJids, ...normalizedExtras])];
+
+    const payload = {
+      document: docBuffer,
+      mimetype: mimeType,
+      fileName: fileName.endsWith('.pdf') || fileName.includes('.') ? fileName : `${fileName}.pdf`,
+      ...(caption ? { caption } : {}),
+      ...(allMentions.length ? { mentions: allMentions } : {}),
+    };
+    const sendOptions = quotedMsg ? { quoted: quotedMsg } : {};
+
+    const sent = await sockRef.sendMessage(jid, payload, sendOptions);
+    if (sent?.key?.id) {
+      botSentMessageIds.add(sent.key.id);
+      if (botSentMessageIds.size > 200) {
+        const oldest = botSentMessageIds.values().next().value;
+        botSentMessageIds.delete(oldest);
+      }
+    }
+    await sockRef.sendPresenceUpdate('paused', jid);
+    console.log(`[WhatsApp] 📄 Sent document "${payload.fileName}" to ${jid} (${docBuffer.length} bytes)`);
+    return sent;
+  } catch (err) {
+    console.error('[sendDocumentMessage] Failed to send document:', err.message);
+    return null;
+  }
+}
+
+/**
+ * Sends a native WhatsApp Scheduled Call creation card (`scheduledCallCreationMessage`).
+ * @param {object} sockRef
+ * @param {string} jid
+ * @param {object} opts
+ * @param {string} opts.title
+ * @param {number} opts.scheduledTimestampMs - Unix timestamp in milliseconds
+ * @param {'voice'|'video'} [opts.callType='voice']
+ */
+export async function sendScheduledCallMessage(
+  sockRef,
+  jid,
+  { title = 'Squad Call', scheduledTimestampMs, callType = 'voice' } = {}
+) {
+  if (!sockRef) {
+    console.error('[sendScheduledCallMessage] Socket not available yet.');
+    return { success: false, error: 'Socket not ready' };
+  }
+  try {
+    await randomDelay(1000, 2000);
+    const numericCallType = String(callType).toLowerCase() === 'video' ? 2 : 1; // 1 = VOICE, 2 = VIDEO
+    const tsMs = Number(scheduledTimestampMs) || Date.now() + 30 * 60 * 1000;
+
+    const messageContent = {
+      scheduledCallCreationMessage: {
+        scheduledTimestampMs: tsMs,
+        callType: numericCallType,
+        title: String(title || 'Squad Sync').slice(0, 100),
+      },
+    };
+
+    const msgId = await sockRef.relayMessage(jid, messageContent, {});
+    if (msgId) {
+      botSentMessageIds.add(msgId);
+      if (botSentMessageIds.size > 200) {
+        const oldest = botSentMessageIds.values().next().value;
+        botSentMessageIds.delete(oldest);
+      }
+    }
+    console.log(`[WhatsApp] 📞 Sent native Scheduled Call card to ${jid}: "${title}" (${callType})`);
+    return { success: true, msgId };
+  } catch (err) {
+    console.warn('[sendScheduledCallMessage] Native call card notice:', err.message);
+    return { success: false, error: err.message };
+  }
+}
+
+/**
  * Send a native WhatsApp poll.
  * @param {object}   sockRef         - The Baileys socket.
  * @param {string}   jid             - Target chat JID.

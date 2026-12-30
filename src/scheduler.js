@@ -40,6 +40,10 @@ import {
   markReminderSent,
   recordPollCreated,
   getRecentVibeSummary,
+  getCallsDueFor15MinAlert,
+  markCall15MinNotified,
+  getCallsDueToStartNow,
+  markCallStarted,
   getNow,
 } from './db.js';
 import {
@@ -393,32 +397,83 @@ async function runDueReminderWatchdog(sock) {
 
     // 6b. Check tasks that are due now
     const dueTasks = getTasksDueNow();
-    if (dueTasks.length === 0) return;
+    if (dueTasks.length > 0) {
+      const groups = getTargetGroups();
 
-    const groups = getTargetGroups();
+      for (const task of dueTasks) {
+        const alertText =
+          `⏰ *REMINDER: TASK DUE NOW!* ⏰\n\n` +
+          `*Task:* ${task.title}\n` +
+          (task.description ? `📝 *Details:* ${task.description}\n` : '') +
+          (task.project_name ? `📁 *Project:* ${task.project_name}\n` : '') +
+          `📅 *Due:* ${task.due_date}\n` +
+          `\nOya, time to get this done! 🚀`;
 
-    for (const task of dueTasks) {
-      const alertText =
-        `⏰ *REMINDER: TASK DUE NOW!* ⏰\n\n` +
-        `*Task:* ${task.title}\n` +
-        (task.description ? `📝 *Details:* ${task.description}\n` : '') +
-        (task.project_name ? `📁 *Project:* ${task.project_name}\n` : '') +
-        `📅 *Due:* ${task.due_date}\n` +
-        `\nOya, time to get this done! 🚀`;
-
-      if (task.assigned_to_jid) {
-        await sendSafeMessage(sock, task.assigned_to_jid, alertText);
-        console.log(`[Scheduler] 🔔 Due reminder sent to ${task.assigned_to_jid} for task #${task.id}`);
-      }
-
-      for (const groupJid of groups) {
-        if (groupJid !== task.assigned_to_jid) {
-          const mention = task.assigned_to_jid ? [task.assigned_to_jid] : [];
-          await sendSafeMessage(sock, groupJid, alertText, null, mention);
+        if (task.assigned_to_jid) {
+          await sendSafeMessage(sock, task.assigned_to_jid, alertText);
+          console.log(`[Scheduler] 🔔 Due reminder sent to ${task.assigned_to_jid} for task #${task.id}`);
         }
-      }
 
-      markTaskDueNotified(task.id);
+        const targetGroups = task.group_jid ? groups.filter((g) => g === task.group_jid) : groups;
+        for (const groupJid of targetGroups) {
+          if (groupJid !== task.assigned_to_jid) {
+            const mention = task.assigned_to_jid && task.assigned_to_jid.endsWith('@s.whatsapp.net')
+              ? [task.assigned_to_jid]
+              : [];
+            await sendSafeMessage(sock, groupJid, alertText, null, mention);
+          }
+        }
+
+        markTaskDueNotified(task.id);
+      }
+    }
+
+    // 6c. 15-minute heads-up for upcoming scheduled calls
+    const upcomingCalls = getCallsDueFor15MinAlert();
+    for (const call of upcomingCalls) {
+      const icon = call.call_type === 'video' ? '📹' : '📞';
+      const linkLine = call.meeting_link ? `\n🔗 *Join Link:* ${call.meeting_link}` : '';
+      const descLine = call.description ? `\n📝 *Agenda:* ${call.description}` : '';
+      const headsUp =
+        `${icon} *CALL IN ~15 MINUTES!* ⏳\n\n` +
+        `*${call.title}* (${call.call_type.toUpperCase()} CALL)\n` +
+        `🕒 *Time:* ${call.scheduled_time}${descLine}${linkLine}\n\n` +
+        `_Squad, wrap up what you're doing so we start sharp sharp!_ 🚀`;
+
+      await sendSafeMessage(sock, call.group_jid, headsUp);
+      markCall15MinNotified(call.id);
+      console.log(`[Scheduler] 📞 Sent 15m heads-up for call #${call.id} to ${call.group_jid}`);
+    }
+
+    // 6d. Scheduled calls starting right now
+    const startingCalls = getCallsDueToStartNow();
+    if (startingCalls.length > 0) {
+      const phoneMentions = getAllMembers()
+        .map((m) => m.jid)
+        .filter((j) => j && j.endsWith('@s.whatsapp.net'));
+
+      for (const call of startingCalls) {
+        const icon = call.call_type === 'video' ? '📹' : '📞';
+        const linkLine = call.meeting_link ? `\n🔗 *Join Now:* ${call.meeting_link}` : '\n_Tap the scheduled WhatsApp call card in chat or start the group call now!_';
+        const descLine = call.description ? `\n📝 *Agenda:* ${call.description}` : '';
+        const isGroupTarget = call.group_jid && call.group_jid.endsWith('@g.us');
+
+        const startAlert =
+          `🚨 ${icon} *CALL STARTING NOW: ${call.title}* ${icon}\n\n` +
+          `• *Type:* ${call.call_type === 'video' ? 'Video Call 📹' : 'Voice Call 📞'}\n` +
+          `• *Scheduled By:* ${call.created_by_name || 'Squad'}${descLine}${linkLine}\n\n` +
+          `_Oya squad, hop in! No African time today o!_ 🔥`;
+
+        await sendSafeMessage(
+          sock,
+          call.group_jid,
+          startAlert,
+          null,
+          isGroupTarget ? phoneMentions : []
+        );
+        markCallStarted(call.id);
+        console.log(`[Scheduler] 📞 Triggered start alert for call #${call.id} (${call.title})`);
+      }
     }
   } catch (err) {
     console.error('[Scheduler] Minute reminder watchdog error:', err.message);
