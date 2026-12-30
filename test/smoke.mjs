@@ -308,4 +308,10 @@ test('Post-tool fallback preserves queued images/PDFs/calls instead of emitting 
     scheduledCalls: [{ title: 'Team Sync', callType: 'voice', scheduledTime: '2026-12-30 11:30:00' }],
   });
   assert.ok(callFallback.includes('Team Sync') && !callFallback.includes('glitched'));
+
+  const readOnlyFallback = synthesizePostToolFallback({
+    finalText: '',
+    executedTools: [{ name: 'search_chat_history', args: { keyword: 'hackathon' }, result: { messages: [] } }],
+  });
+  assert.ok(!readOnlyFallback.includes('Action completed'), 'Read-only lookup must not falsely claim Action completed');
 });

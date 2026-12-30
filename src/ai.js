@@ -1120,6 +1120,30 @@ async function callGeminiWithRetryAndFallback(params) {
  * (e.g. image/PDF/call/poll/task) so a 429/503 on the follow-up chat sentence never
  * discards completed actions or emits "Omo, my brain glitched".
  */
+const ACTION_TOOLS = new Set([
+  'assign_task',
+  'update_task_status',
+  'reassign_task',
+  'delete_task',
+  'add_deadline',
+  'delete_deadline',
+  'save_project_note',
+  'upsert_team_member',
+  'set_reminder',
+  'save_code_snippet',
+  'create_poll',
+  'vote_in_poll',
+  'save_project_resource',
+  'generate_image',
+  'create_pdf_document',
+  'schedule_call',
+  'cancel_scheduled_call',
+]);
+
+function hasExecutedActionTool(executedTools = []) {
+  return executedTools.some((t) => ACTION_TOOLS.has(t.name));
+}
+
 export function synthesizePostToolFallback({
   finalText = '',
   executedTools = [],
@@ -1150,8 +1174,9 @@ export function synthesizePostToolFallback({
     return '';
   }
 
-  if (executedTools.length > 0) {
-    const last = executedTools[executedTools.length - 1];
+  if (hasExecutedActionTool(executedTools)) {
+    const actionTools = executedTools.filter((t) => ACTION_TOOLS.has(t.name));
+    const last = actionTools[actionTools.length - 1];
     if (last.name === 'assign_task' && last.result?.task) {
       return `✅ *Task #${last.result.task.id} created:* *${last.result.task.title}*${last.result.task.assigned_to_name ? ` → ${last.result.task.assigned_to_name}` : ''}. We move! 🚀`;
     }
@@ -1245,9 +1270,10 @@ async function askAIOpenAI({ endpoint, apiKey, model, systemPrompt, userMessage,
         extraHeaders,
       });
     } catch (err) {
-      // If tools ALREADY executed on iteration 0+, preserve their queued outputs instead of aborting!
-      if (executedTools.length > 0) {
-        console.warn(`[AI] Follow-up turn on ${model} hit error after tool execution (${err.message}). Preserving tool output.`);
+      // ONLY preserve & stop failover if an actual side-effect / action tool already ran.
+      // If only read-only lookup tools ran (e.g. search_chat_history), re-throw so askAI fails over to Gemini/next model!
+      if (hasExecutedActionTool(executedTools)) {
+        console.warn(`[AI] Follow-up turn on ${model} hit error after action tool (${err.message}). Preserving tool output.`);
         break;
       }
       throw err;
@@ -1382,12 +1408,12 @@ async function askAIGemini(groupJid, systemPrompt, userMessage, mediaData, meta 
           systemInstruction: systemPrompt,
           tools: TOOLS,
           temperature: 0.7,
-          maxOutputTokens: 1200,
+          maxOutputTokens: 4096,
         },
       });
     } catch (err) {
-      if (executedTools.length > 0) {
-        console.warn(`[AI] Gemini follow-up turn hit error after tool execution (${err.message}). Preserving tool output.`);
+      if (hasExecutedActionTool(executedTools)) {
+        console.warn(`[AI] Gemini follow-up turn hit error after action tool (${err.message}). Preserving tool output.`);
         break;
       }
       throw err;
