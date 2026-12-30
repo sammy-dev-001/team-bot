@@ -214,50 +214,72 @@ export async function sendDocumentMessage(
 }
 
 /**
- * Sends a native WhatsApp Scheduled Call creation card (`scheduledCallCreationMessage`).
- * @param {object} sockRef
- * @param {string} jid
- * @param {object} opts
- * @param {string} opts.title
- * @param {number} opts.scheduledTimestampMs - Unix timestamp in milliseconds
- * @param {'voice'|'video'} [opts.callType='voice']
+ * Requests a REAL WhatsApp Call Link (`https://call.whatsapp.com/voice/<token>` or `/video/<token>`)
+ * directly from WhatsApp's servers via the native `call` IQ stanza.
+ * Returns the real URL string, or `null` if the account/server declines it.
+ */
+export async function createWhatsAppCallLink(sockRef, { callType = 'voice', startTimeSec = null } = {}) {
+  if (!sockRef || typeof sockRef.query !== 'function') return null;
+  try {
+    const isVideo = String(callType).toLowerCase() === 'video';
+    const media = isVideo ? 'video' : 'audio';
+    const linkCreateNode = {
+      tag: 'link_create',
+      attrs: { media },
+      ...(startTimeSec ? { content: [{ tag: 'event', attrs: { start_time: String(Math.floor(startTimeSec)) } }] } : {}),
+    };
+
+    const res = await sockRef.query({
+      tag: 'iq',
+      attrs: {
+        to: '@s.whatsapp.net',
+        type: 'set',
+        xmlns: 'call',
+      },
+      content: [linkCreateNode],
+    });
+
+    // Extract token from <link_create token="..."/>
+    const contentNodes = Array.isArray(res?.content) ? res.content : [];
+    const linkNode = contentNodes.find((n) => n?.tag === 'link_create') || contentNodes[0];
+    const token = linkNode?.attrs?.token;
+    if (token) {
+      const url = `https://call.whatsapp.com/${isVideo ? 'video' : 'voice'}/${token}`;
+      console.log(`[WhatsApp] 🔗 Generated REAL WhatsApp Call Link: ${url}`);
+      return url;
+    }
+    return null;
+  } catch (err) {
+    console.warn('[createWhatsAppCallLink] Could not generate native WhatsApp call link:', err.message);
+    return null;
+  }
+}
+
+/**
+ * Generates a real WhatsApp Call Link (when supported by WhatsApp) for a scheduled call.
+ * Note: We intentionally do NOT relay raw `scheduledCallCreationMessage` protobufs because
+ * newer WhatsApp / WhatsApp Business clients render them as "Your version doesn't support it".
  */
 export async function sendScheduledCallMessage(
   sockRef,
   jid,
-  { title = 'Squad Call', scheduledTimestampMs, callType = 'voice' } = {}
+  { title = 'Squad Call', scheduledTimestampMs, callType = 'voice', existingLink = '' } = {}
 ) {
   if (!sockRef) {
     console.error('[sendScheduledCallMessage] Socket not available yet.');
-    return { success: false, error: 'Socket not ready' };
+    return { success: false, callLink: existingLink || '' };
   }
-  try {
-    await randomDelay(1000, 2000);
-    const numericCallType = String(callType).toLowerCase() === 'video' ? 2 : 1; // 1 = VOICE, 2 = VIDEO
-    const tsMs = Number(scheduledTimestampMs) || Date.now() + 30 * 60 * 1000;
 
-    const messageContent = {
-      scheduledCallCreationMessage: {
-        scheduledTimestampMs: tsMs,
-        callType: numericCallType,
-        title: String(title || 'Squad Sync').slice(0, 100),
-      },
-    };
-
-    const msgId = await sockRef.relayMessage(jid, messageContent, {});
-    if (msgId) {
-      botSentMessageIds.add(msgId);
-      if (botSentMessageIds.size > 200) {
-        const oldest = botSentMessageIds.values().next().value;
-        botSentMessageIds.delete(oldest);
-      }
+  let callLink = existingLink || '';
+  if (!callLink) {
+    const startTimeSec = scheduledTimestampMs ? Math.floor(Number(scheduledTimestampMs) / 1000) : null;
+    const realWaLink = await createWhatsAppCallLink(sockRef, { callType, startTimeSec });
+    if (realWaLink) {
+      callLink = realWaLink;
     }
-    console.log(`[WhatsApp] 📞 Sent native Scheduled Call card to ${jid}: "${title}" (${callType})`);
-    return { success: true, msgId };
-  } catch (err) {
-    console.warn('[sendScheduledCallMessage] Native call card notice:', err.message);
-    return { success: false, error: err.message };
   }
+
+  return { success: true, callLink };
 }
 
 /**

@@ -1832,4 +1832,9 @@ export function markCallStarted(id) {
   db.prepare(`UPDATE scheduled_calls SET notified_start = 1, status = 'completed' WHERE id = ?`).run(id);
 }
 
+export function updateScheduledCallLink(id, meeting_link) {
+  if (!id || !meeting_link) return;
+  db.prepare(`UPDATE scheduled_calls SET meeting_link = ? WHERE id = ?`).run(meeting_link, id);
+}
+
 export default db;

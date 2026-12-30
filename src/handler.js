@@ -57,6 +57,7 @@ import {
   createScheduledCall,
   listScheduledCalls,
   cancelScheduledCall,
+  updateScheduledCallLink,
 } from './db.js';
 import { askAI, generateStandupBrief, transcribeAudioWithGroq, generateRecapDigest } from './ai.js';
 import {
@@ -1833,25 +1834,29 @@ export async function handleMessage(sock, msg) {
     }
 
     const callType = isVideoCmd || /\bvideo\b/i.test(parsed.title) ? 'video' : 'voice';
+    const linkRes = await sendScheduledCallMessage(sock, remoteJid, {
+      title: parsed.title,
+      scheduledTimestampMs: parsed.timestampMs,
+      callType,
+      existingLink: parsed.meetingLink,
+    });
+    const finalLink = linkRes?.callLink || parsed.meetingLink || '';
+
     const callRecord = createScheduledCall({
       group_jid: remoteJid,
       title: parsed.title,
       call_type: callType,
       scheduled_time: parsed.scheduledTime,
       scheduled_ts_ms: parsed.timestampMs,
-      meeting_link: parsed.meetingLink,
+      meeting_link: finalLink,
       created_by_jid: senderJid,
       created_by_name: senderName,
     });
 
-    await sendScheduledCallMessage(sock, remoteJid, {
-      title: callRecord.title,
-      scheduledTimestampMs: parsed.timestampMs,
-      callType,
-    });
-
     const icon = callType === 'video' ? '📹' : '📞';
-    const linkLine = callRecord.meeting_link ? `\n• *Link:* ${callRecord.meeting_link}` : '';
+    const linkLine = finalLink
+      ? `\n• *Join Link:* ${finalLink}`
+      : `\n• *How to join:* Tap the group ${icon} call button at the top when I ping everyone!`;
     await sendSafeMessage(
       sock,
       remoteJid,
@@ -2562,17 +2567,27 @@ Decision Rules:
     }
   }
 
-  // ── 11e. Dispatch any AI-scheduled native WhatsApp call cards ────────────
+  // ── 11e. Generate real WhatsApp Call Link (when supported) for AI-scheduled calls ─
 
   for (const sc of scheduledCalls) {
     try {
-      await sendScheduledCallMessage(sock, sc.jid || remoteJid, {
+      const linkRes = await sendScheduledCallMessage(sock, sc.jid || remoteJid, {
         title: sc.title,
         scheduledTimestampMs: sc.scheduledTimestampMs,
         callType: sc.callType,
       });
+      if (linkRes?.callLink) {
+        if (sc.id) updateScheduledCallLink(sc.id, linkRes.callLink);
+        const icon = sc.callType === 'video' ? '📹' : '📞';
+        await sendSafeMessage(
+          sock,
+          sc.jid || remoteJid,
+          `${icon} *WhatsApp Call Link for "${sc.title}":*\n${linkRes.callLink}`,
+          msg
+        );
+      }
     } catch (callErr) {
-      console.error('[Handler] Failed to send scheduled call card:', callErr.message);
+      console.error('[Handler] Failed to generate WhatsApp call link:', callErr.message);
     }
   }
 

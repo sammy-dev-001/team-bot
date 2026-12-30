@@ -413,9 +413,10 @@ export async function generateImageBuffer(prompt) {
   const geminiImageModels = [
     process.env.GEMINI_IMAGE_MODEL,
     'gemini-nano-banana-2.1',
+    'gemini-3.1-flash-image',
     'gemini-3.1-flash-lite-image',
-    'gemini-nano-banana-3',
     'gemini-3-pro-image',
+    'gemini-nano-banana-3',
   ].filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
   // 1. Try Gemini Nano Banana models when GEMINI_API_KEY is available
@@ -441,10 +442,13 @@ export async function generateImageBuffer(prompt) {
         if (res.ok) {
           const json = await res.json();
           const extracted = extractImageFromInteractionsPayload(json);
-          if (extracted?.buffer?.length > 100) {
+          if (extracted?.buffer?.length > 1000) {
             console.log(`[MediaGen] 🎨 Generated image via Gemini Interactions (${model})`);
             return { ...extracted, provider: model };
           }
+        } else {
+          const errSnippet = (await res.text()).slice(0, 180);
+          console.warn(`[MediaGen] Gemini Interactions (${model}) HTTP ${res.status}: ${errSnippet}`);
         }
       } catch (err) {
         console.warn(`[MediaGen] Interactions image call (${model}) notice:`, err.message);
@@ -464,7 +468,7 @@ export async function generateImageBuffer(prompt) {
           for (const part of parts) {
             if (part?.inlineData?.data && (part.inlineData.mimeType || '').startsWith('image/')) {
               const buffer = Buffer.from(part.inlineData.data, 'base64');
-              if (buffer.length > 100) {
+              if (buffer.length > 1000) {
                 console.log(`[MediaGen] 🎨 Generated image via Gemini generateContent (${model})`);
                 return {
                   buffer,
@@ -475,18 +479,41 @@ export async function generateImageBuffer(prompt) {
             }
           }
         } catch (err) {
-          console.warn(`[MediaGen] generateContent image (${model}) notice:`, err.message);
+          console.warn(`[MediaGen] generateContent image (${model}) notice:`, err.message?.slice(0, 180));
+        }
+      }
+    }
+
+    // 1c. Try Imagen 4 via @google/genai generateImages if Nano Banana models were unavailable on this key
+    if (aiClient && typeof aiClient.models?.generateImages === 'function') {
+      for (const imagenModel of ['imagen-4.0-fast-generate-001', 'imagen-4.0-generate-001']) {
+        try {
+          const res = await aiClient.models.generateImages({
+            model: imagenModel,
+            prompt: cleanPrompt,
+            config: { numberOfImages: 1, outputMimeType: 'image/png' },
+          });
+          const b64 = res?.generatedImages?.[0]?.image?.imageBytes;
+          if (b64) {
+            const buffer = Buffer.from(b64, 'base64');
+            if (buffer.length > 1000) {
+              console.log(`[MediaGen] 🎨 Generated image via ${imagenModel} (${buffer.length} bytes)`);
+              return { buffer, mimeType: 'image/png', provider: imagenModel };
+            }
+          }
+        } catch (err) {
+          console.warn(`[MediaGen] ${imagenModel} notice:`, err.message?.slice(0, 180));
         }
       }
     }
   }
 
-  // 2. Zero-key free fallback via Pollinations so Groq-only / free setups still generate images reliably
+  // 2. High-quality Flux fallback via Pollinations (explicit `model=flux&enhance=true` avoids low-res placeholders)
   const seed = Math.floor(Math.random() * 1_000_000);
-  const encoded = encodeURIComponent(cleanPrompt.slice(0, 400));
+  const encoded = encodeURIComponent(cleanPrompt.slice(0, 450));
   const fallbackUrls = [
-    `https://image.pollinations.ai/prompt/${encoded}?width=1024&height=1024&nologo=true&seed=${seed}`,
-    `https://gen.pollinations.ai/image/${encoded}?width=1024&height=1024&nologo=true&seed=${seed}`,
+    `https://image.pollinations.ai/prompt/${encoded}?model=flux&enhance=true&width=1024&height=1024&nologo=true&seed=${seed}`,
+    `https://gen.pollinations.ai/image/${encoded}?model=flux&enhance=true&width=1024&height=1024&nologo=true&seed=${seed}`,
   ];
 
   let lastStatus = 'timeout';
@@ -500,14 +527,19 @@ export async function generateImageBuffer(prompt) {
         lastStatus = `HTTP ${res.status}`;
         continue;
       }
+      const ctype = res.headers.get('content-type') || '';
+      if (!ctype.startsWith('image/')) {
+        lastStatus = `Non-image content-type (${ctype})`;
+        continue;
+      }
       const arrBuf = await res.arrayBuffer();
       const buffer = Buffer.from(arrBuf);
-      if (buffer.length > 200) {
-        console.log(`[MediaGen] 🎨 Generated image via fallback provider (${buffer.length} bytes)`);
+      if (buffer.length > 5000) {
+        console.log(`[MediaGen] 🎨 Generated image via Flux fallback (${buffer.length} bytes)`);
         return {
           buffer,
-          mimeType: res.headers.get('content-type') || 'image/jpeg',
-          provider: 'pollinations',
+          mimeType: ctype || 'image/jpeg',
+          provider: 'pollinations-flux',
         };
       }
     } catch (fbErr) {

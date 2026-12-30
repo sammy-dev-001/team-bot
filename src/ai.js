@@ -485,14 +485,26 @@ const TOOLS = [
 
 // ─── OpenAI-Compatible Tool Schema Conversion ─────────────────────────────────
 
-function convertGeminiSchemaToOpenAI(schema) {
+function convertGeminiSchemaToOpenAI(schema, isOptional = false) {
   if (!schema || typeof schema !== 'object') return schema;
   const res = Array.isArray(schema) ? [] : {};
+  const requiredSet = new Set(Array.isArray(schema.required) ? schema.required : []);
+
   for (const [k, v] of Object.entries(schema)) {
     if (k === 'type' && typeof v === 'string') {
-      res[k] = v.toLowerCase();
+      const lower = v.toLowerCase();
+      // Groq's strict tool validator rejects `null` on optional scalar fields unless nullable
+      res[k] = isOptional && !schema.enum && (lower === 'string' || lower === 'number' || lower === 'integer')
+        ? [lower, 'null']
+        : lower;
+    } else if (k === 'properties' && typeof v === 'object' && v !== null) {
+      const props = {};
+      for (const [propName, propSchema] of Object.entries(v)) {
+        props[propName] = convertGeminiSchemaToOpenAI(propSchema, !requiredSet.has(propName));
+      }
+      res[k] = props;
     } else if (typeof v === 'object' && v !== null) {
-      res[k] = convertGeminiSchemaToOpenAI(v);
+      res[k] = convertGeminiSchemaToOpenAI(v, false);
     } else {
       res[k] = v;
     }
@@ -963,7 +975,7 @@ ${turnLines}
 • QUOTED MESSAGES: When "═════ REPLIED-TO PREVIOUS MESSAGE (from X) ═════" appears, treat it as the primary subject. If the user only tagged @${botName}, review/answer/solve that quoted message directly.
 • IMAGE GENERATION: You CAN generate and send real images! When asked to generate/draw/design an image, logo, or mockup, ALWAYS call generate_image with a vivid visual prompt and a short caption. Ignore any older chat messages saying you couldn't.
 • PDF DOCUMENTS: You CAN create and send real downloadable .pdf files! When asked for a PDF (PRD, notes, report, spec), call create_pdf_document with structured sections.
-• CALL SCHEDULING: You CAN schedule voice/video calls! Compute local "YYYY-MM-DD HH:MM:SS" from CURRENT CONTEXT and call schedule_call (sends native WhatsApp Call card + 15m & start alerts).
+• CALL SCHEDULING: You CAN schedule voice/video calls! Compute local "YYYY-MM-DD HH:MM:SS" from CURRENT CONTEXT and call schedule_call (attempts a real WhatsApp Call Link + sets 15m & start alerts). NEVER invent or fabricate fake Google Meet, Zoom, or WhatsApp URLs (like "meet.google.com/abc-defg-hij")! If the user didn't give an external link, leave meeting_link empty and let the system attach a real WhatsApp call link or remind everyone to tap the group call button.
 • POLL VOTING: When asked to vote in a poll, call vote_in_poll with exact option text (if poll predates native voting, share your pick in chat).
 • VOICE RECAPS: When asked to recap/summarize a voice note, organize into 🎯 *Key Decisions*, 📋 *Action Items & Assignees*, ⏰ *Deadlines*, 💡 *Next Steps*, and offer to create tasks.
 • DIRECTORY & MEMORY: Call upsert_team_member whenever someone shares their role, stack, email, full name, or focus. Call find_skill_experts for "who knows X?", get_my_day for daily focus, and search_chat_history for older 90-day recall.
@@ -1125,7 +1137,7 @@ export function synthesizePostToolFallback({
   if (scheduledCalls.length > 0) {
     const sc = scheduledCalls[scheduledCalls.length - 1];
     const icon = sc.callType === 'video' ? '📹' : '📞';
-    return `${icon} *Call Locked In!* Scheduled *${sc.title}* (${sc.callType} call) for *${sc.scheduledTime}*. Native call card + 15-min & start-time alerts are set! 🚀`;
+    return `${icon} *Call Locked In!* Scheduled *${sc.title}* (${sc.callType} call) for *${sc.scheduledTime}*. I'll ping the squad 15 mins before and right when it starts! 🚀`;
   }
 
   if (pollVotes.length > 0) {
@@ -1169,7 +1181,11 @@ async function askAIOpenAI({ endpoint, apiKey, model, systemPrompt, userMessage,
     { role: 'system', content: systemPrompt },
   ];
 
-  if (mediaData) {
+  const supportsVision =
+    endpoint.includes('openrouter') ||
+    /vision|llama-4|maverick|scout/i.test(model || '');
+
+  if (mediaData && supportsVision) {
     const items = Array.isArray(mediaData) ? mediaData : [mediaData];
     const imageParts = [];
     for (const item of items) {
